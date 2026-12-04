@@ -1,0 +1,56 @@
+{
+  "feature": "client-reply-status-to-notebook",
+  "stages": [
+    {
+      "id": "P1",
+      "goal": "Status bridge helpers + JournalRow.application_status",
+      "inputs": ["src/journal/notebook_sync.py", "design/client-reply-status.json"],
+      "actions": [
+        "Add excel_status_to_gs_status() with map from design",
+        "Extend JournalRow with application_status: str",
+        "iter_journal_rows reads Excel Статус column"
+      ],
+      "checks": ["unit tests map known excel→gs incl Ответ получен→Собеседование"],
+      "result": "pure mapping + row field",
+      "rollback": "revert notebook_sync JournalRow changes"
+    },
+    {
+      "id": "P2",
+      "goal": "decide_upsert writes/refreshes GS status from journal",
+      "inputs": ["P1", "decide_upsert"],
+      "actions": [
+        "On insert: use mapped status (not only DEFAULT_STATUS)",
+        "On update: if mapped status != existing GS status → update (along with letter/comment)",
+        "Do not downgrade GS Оффер/Отказ/Собеседование to Отклик ушел unless Excel is Отказ/Без ответа explicitly — MVP: always trust mapped Excel status"
+      ],
+      "checks": ["tests decide_upsert insert+update status refresh"],
+      "result": "/notebook sync propagates Собеседование",
+      "rollback": "restore previous decide_upsert"
+    },
+    {
+      "id": "P3",
+      "goal": "Demo apply 3265457",
+      "inputs": ["P2", "VPS journal", "notebook credentials"],
+      "actions": [
+        "On VPS: JournalWriter.update_status_by_project_id('3265457', status='Ответ получен', result='Ответ заказчика в inbox @joomartmoldokanov')",
+        "Trigger notebook sync (local watcher or notebook_cli) for recent rows including 3265457",
+        "Verify GS Статус заявки=Собеседование for link containing 3265457"
+      ],
+      "checks": ["Excel status Ответ получен", "GS status Собеседование", "TG notebook summary ok if used"],
+      "result": "example row marked",
+      "rollback": "restore previous Excel status Подготовлен; GS status Отклик ушел",
+      "contingency": "If 3265457 missing from GS — insert via sync; if min_date filter drops Oct 2026 row — temporarily include or force upsert that link"
+    }
+  ],
+  "risks": [
+    "DEFAULT_MIN_DATE=2026-09-01 includes 2026-10-09 OK",
+    "Notebook sync runs locally with Google creds — may need local notebook_cli",
+    "VPS journal is source of truth for /notebook bridge"
+  ],
+  "dod": [
+    "3265457 Excel=Ответ получен",
+    "Notebook GS Статус заявки=Собеседование for that project",
+    "pytest for map+upsert green"
+  ]
+}
+}

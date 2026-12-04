@@ -1,0 +1,58 @@
+{
+  "feature": "client-reply-status-to-notebook",
+  "example": {
+    "platform": "kwork",
+    "project_id": "3265457",
+    "buyer_username": "joomartmoldokanov",
+    "evidence": "kwork inbox dialog; project page 404 but chat alive"
+  },
+  "c4_containers": [
+    "freelance-responder (VPS): journal.xlsx + inbox pollers",
+    "NotebookWatcher (local): /notebook → Google Sheet",
+    "Google Sheet Notebook: col Статус заявки"
+  ],
+  "status_bridge": {
+    "excel_journal_col": "Статус",
+    "gs_notebook_col": "Статус заявки",
+    "map": {
+      "Подготовлен": "Отклик ушел",
+      "Отправлен": "Отклик ушел",
+      "Просмотрен": "Отклик ушел",
+      "Ответ получен": "Собеседование",
+      "Диалог": "Собеседование",
+      "Созвон": "Собеседование",
+      "Созвон назначен": "Собеседование",
+      "Тестовое": "Собеседование",
+      "Тестовое задание": "Собеседование",
+      "В работе": "Оффер",
+      "Заказ": "Оффер",
+      "Закрыт (успех)": "Оффер",
+      "Отказ": "Отказ",
+      "Без ответа": "Нет ответа"
+    },
+    "default_gs": "Отклик ушел"
+  },
+  "mvp_scope": [
+    "Read Excel Статус into JournalRow",
+    "Map to GS Статус заявки on insert/update",
+    "Update decide_upsert: status change triggers update (not only vacancy/comment/letter)",
+    "One-shot mark 3265457 Excel=Ответ получен + notebook sync → Собеседование",
+    "Tests for map + decide_upsert status refresh"
+  ],
+  "out_of_scope_mvp": [
+    "Auto inbox→journal wiring (follow-up after demo)",
+    "Habr/Zerocoder reply watch",
+    "Changing Excel dropdown to include literal Собеседование"
+  ],
+  "dfd": {
+    "sources": ["Excel response_journal.xlsx"],
+    "transform": "excel_status_to_gs_status()",
+    "sink": "Google Sheet Статус заявки via /notebook sync"
+  },
+  "sequence": [
+    "1. JournalWriter.update_status_by_project_id(3265457, Ответ получен, result=reply note)",
+    "2. /notebook or sync_journal_to_notebook reads status + maps",
+    "3. GS row for 3265457 gets Статус заявки=Собеседование"
+  ]
+}
+}

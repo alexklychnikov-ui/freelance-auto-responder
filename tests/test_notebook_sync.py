@@ -10,6 +10,7 @@ from src.journal.notebook_sync import (
     GS_HEADERS,
     JournalRow,
     decide_upsert,
+    excel_status_to_gs_status,
     filter_rows,
     find_worksheet_ci,
     format_gs_date,
@@ -119,6 +120,18 @@ def test_filter_rows_inclusive() -> None:
     assert [r.norm_link for r in out] == ["kwork:1"]
 
 
+def test_excel_status_to_gs_status_map() -> None:
+    assert excel_status_to_gs_status("Отправлен") == "Отклик ушел"
+    assert excel_status_to_gs_status("Ответ получен") == "Собеседование"
+    assert excel_status_to_gs_status("Диалог") == "Собеседование"
+    assert excel_status_to_gs_status("В работе") == "Оффер"
+    assert excel_status_to_gs_status("Заказ") == "Оффер"
+    assert excel_status_to_gs_status("Отказ") == "Отказ"
+    assert excel_status_to_gs_status("Без ответа") == "Нет ответа"
+    assert excel_status_to_gs_status("") == "Отклик ушел"
+    assert excel_status_to_gs_status("неизвестный") == "Отклик ушел"
+
+
 def test_decide_upsert_insert_defaults() -> None:
     row = JournalRow(
         response_date=date(2026, 10, 1),
@@ -138,7 +151,22 @@ def test_decide_upsert_insert_defaults() -> None:
     assert decision.values[7] == ""
 
 
-def test_decide_upsert_update_preserves_status_and_vip() -> None:
+def test_decide_upsert_insert_maps_reply_to_interview() -> None:
+    row = JournalRow(
+        response_date=date(2026, 10, 1),
+        link="https://kwork.ru/projects/9/view",
+        norm_link="kwork:9",
+        vacancy="Bot",
+        response_text="Cover letter",
+        comment="Client request text",
+        application_status="Ответ получен",
+    )
+    decision = decide_upsert(row, existing=None, next_number=7)
+    assert decision.action == "insert"
+    assert decision.values[4] == "Собеседование"
+
+
+def test_decide_upsert_update_refreshes_status_preserves_vip() -> None:
     row = JournalRow(
         response_date=date(2026, 10, 1),
         link="https://kwork.ru/projects/9/view",
@@ -146,13 +174,14 @@ def test_decide_upsert_update_preserves_status_and_vip() -> None:
         vacancy="New title",
         response_text="NEW LETTER",
         comment="request from journal",
+        application_status="Ответ получен",
     )
     existing = [
         "3",
         "Old vacancy",
         "https://kwork.ru/projects/9/view",
         "01.10.2026",
-        "В работе",
+        "Отклик ушел",
         "old request",
         "OLD LETTER",
         "TRUE",
@@ -160,10 +189,35 @@ def test_decide_upsert_update_preserves_status_and_vip() -> None:
     decision = decide_upsert(row, existing=existing, sheet_row=5)
     assert decision.action == "update"
     assert decision.values[1] == "Old vacancy"  # vacancy kept when filled
-    assert decision.values[4] == "В работе"
+    assert decision.values[4] == "Собеседование"  # Excel status remapped
     assert decision.values[5] == "request from journal"  # request always refreshed
     assert decision.values[6] == "NEW LETTER"
-    assert decision.values[7] == "TRUE"
+    assert decision.values[7] == "TRUE"  # VIP preserved
+
+
+def test_decide_upsert_status_change_alone_triggers_update() -> None:
+    row = JournalRow(
+        response_date=date(2026, 10, 1),
+        link="https://kwork.ru/projects/9/view",
+        norm_link="kwork:9",
+        vacancy="V",
+        response_text="same",
+        comment="c",
+        application_status="Ответ получен",
+    )
+    existing = [
+        "1",
+        "V",
+        "https://kwork.ru/projects/9/view",
+        "01.10.2026",
+        "Отклик ушел",
+        "c",
+        "same",
+        "",
+    ]
+    decision = decide_upsert(row, existing=existing, sheet_row=2)
+    assert decision.action == "update"
+    assert decision.values[4] == "Собеседование"
 
 
 def test_decide_upsert_fills_empty_status_default() -> None:
@@ -247,10 +301,11 @@ def _write_mini_journal(path: Path) -> None:
     for col, header in enumerate(JOURNAL_COLUMNS, start=1):
         ws.cell(row=1, column=col, value=header)
     ws.cell(row=2, column=1, value=1)
-    ws.cell(row=2, column=2, value=date(2026, 9, 15))
+    ws.cell(row=2, column=2, value=date(2026, 11, 15))
     ws.cell(row=2, column=3, value="Kwork")
     ws.cell(row=2, column=4, value="https://kwork.ru/projects/555/view")
     ws.cell(row=2, column=5, value="Telegram-бот")
+    ws.cell(row=2, column=6, value="Отправлен")
     ws.cell(row=2, column=7, value="Жду ответа")
     ws.cell(row=2, column=8, value="Нужен бот для заявок\nдетали")
     ws.cell(row=2, column=9, value="Текст отклика")
@@ -264,10 +319,11 @@ def test_iter_journal_rows(tmp_path: Path) -> None:
     rows = iter_journal_rows(path)
     assert len(rows) == 1
     assert rows[0].norm_link == "kwork:555"
-    assert rows[0].response_date == date(2026, 9, 15)
+    assert rows[0].response_date == date(2026, 11, 15)
     assert rows[0].vacancy == "Telegram-бот"  # Тип проекта → short title
     assert rows[0].comment.startswith("Нужен бот")  # Предложения → request
     assert rows[0].response_text == "Текст отклика"
+    assert rows[0].application_status == "Отправлен"
 
 
 def test_sync_dry_run_with_mock_spreadsheet(tmp_path: Path) -> None:

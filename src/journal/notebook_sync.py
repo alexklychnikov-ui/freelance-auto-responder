@@ -24,6 +24,31 @@ DEFAULT_MIN_DATE = date(2026, 9, 1)
 DEFAULT_STATUS = "Отклик ушел"
 SHEETS_SCOPE = ("https://www.googleapis.com/auth/spreadsheets",)
 
+# Excel journal «Статус» → Google Sheet «Статус заявки»
+EXCEL_TO_GS_STATUS: dict[str, str] = {
+    "Подготовлен": "Отклик ушел",
+    "Отправлен": "Отклик ушел",
+    "Просмотрен": "Отклик ушел",
+    "Ответ получен": "Собеседование",
+    "Диалог": "Собеседование",
+    "Созвон": "Собеседование",
+    "Созвон назначен": "Собеседование",
+    "Тестовое": "Собеседование",
+    "Тестовое задание": "Собеседование",
+    "В работе": "Оффер",
+    "Заказ": "Оффер",
+    "Закрыт (успех)": "Оффер",
+    "Отказ": "Отказ",
+    "Без ответа": "Нет ответа",
+}
+
+
+def excel_status_to_gs_status(excel_status: str) -> str:
+    key = (excel_status or "").strip()
+    if not key:
+        return DEFAULT_STATUS
+    return EXCEL_TO_GS_STATUS.get(key, DEFAULT_STATUS)
+
 GS_HEADERS = [
     "№",
     "Вакансия/заказ",
@@ -64,6 +89,7 @@ class JournalRow:
     response_text: str  # our cover letter → GS «Сопроводительное письмо»
     comment: str  # client request text → GS «Ваш комментарий»
     number: int | None = None
+    application_status: str = ""  # Excel «Статус» → mapped to GS «Статус заявки»
 
 
 def short_order_title(project_type: str, offer_text: str, *, limit: int = 60) -> str:
@@ -270,6 +296,7 @@ def iter_journal_rows(path: str | Path) -> list[JournalRow]:
         date_col = col_index.get("Дата отклика", 2)
         link_col = col_index.get("Ссылка на проект", 4)
         type_col = col_index.get("Тип проекта", 5)
+        status_col = col_index.get("Статус", 6)
         offer_col = col_index.get("Предложения", 8)
         response_col = col_index.get("Отклик", 9)
         num_col = col_index.get("№", 1)
@@ -305,6 +332,9 @@ def iter_journal_rows(path: str | Path) -> list[JournalRow]:
                     # Journal «Предложения» = client brief/request → GS comment col
                     comment=offer_text,
                     number=number,
+                    application_status=_cell_text(
+                        ws.cell(row=row_idx, column=status_col).value
+                    ),
                 )
             )
         return rows
@@ -329,13 +359,14 @@ def decide_upsert(
 ) -> UpsertDecision:
     """Pure upsert policy for Journal → Google Sheet."""
     date_str = format_gs_date(journal_row.response_date)
+    mapped_status = excel_status_to_gs_status(journal_row.application_status)
     if existing is None:
         values = [
             next_number,
             journal_row.vacancy,
             journal_row.link,
             date_str,
-            DEFAULT_STATUS,
+            mapped_status,
             journal_row.comment,
             journal_row.response_text,
             "",
@@ -344,16 +375,19 @@ def decide_upsert(
 
     padded = list(existing) + [""] * max(0, len(GS_HEADERS) - len(existing))
     current_vacancy = padded[1] if len(padded) > 1 else ""
+    current_status = padded[4] if len(padded) > 4 else ""
     current_comment = padded[5] if len(padded) > 5 else ""
     current_letter = padded[6] if len(padded) > 6 else ""
 
     new_vacancy = current_vacancy if not _is_empty(current_vacancy) else journal_row.vacancy
-    # ALWAYS refresh request text + cover letter from journal
+    # ALWAYS refresh request text + cover letter + mapped status from journal
     new_comment = journal_row.comment or current_comment
     new_letter = journal_row.response_text
+    new_status = mapped_status
 
     unchanged = (
         _cell_text(current_vacancy) == _cell_text(new_vacancy)
+        and _cell_text(current_status) == _cell_text(new_status)
         and _cell_text(current_comment) == _cell_text(new_comment)
         and _cell_text(current_letter) == _cell_text(new_letter)
     )
@@ -369,7 +403,7 @@ def decide_upsert(
         new_vacancy,
         padded[2] if not _is_empty(padded[2]) else journal_row.link,
         padded[3] if not _is_empty(padded[3]) else date_str,
-        padded[4] if not _is_empty(padded[4]) else DEFAULT_STATUS,
+        new_status,
         new_comment,
         new_letter,
         padded[7],  # VIP preserved
