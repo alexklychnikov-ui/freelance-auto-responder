@@ -28,6 +28,9 @@ logs/*.log
 logs/agent-worklog.txt
 deploy/headroom-wheel/
 
+# copy-paste reply drafts
+drafts/
+
 # os / ide
 .DS_Store
 Thumbs.db
