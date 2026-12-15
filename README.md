@@ -436,6 +436,16 @@ tar czf /root/freelance-backup-$(date +%F).tar.gz \
 | `deploy/probe_draft_stages_persist.py` | проверка сохранения этапов в черновик |
 | `deploy/reset_journal_exported.py` | сброс флага для повторной синхронизации |
 
+### Notebook-вотчер на ПК: транспорт
+
+`python -m src.journal.notebook_cli watch` держит **одну** долгоживущую SSH-сессию и получает задания потоком (кадры `JOB <size>` + base64-полезная нагрузка, между ними `PING`).
+
+- Раньше каждый цикл делал `scp` раз в 15 секунд: ~5760 SSH-логинов в сутки. Теперь логин один на сессию, переподключение — только при обрыве сети.
+- `ControlMaster`/`ControlPersist` здесь **не работают**: OpenSSH для Windows 9.5p2 отвечает `getsockname failed: Not a socket` (проверено 14.12.2026). Поэтому вместо мультиплексирования — постоянный поток.
+- Кадр отправляется один раз на версию файла (сигнатура `inode-size-mtime`), дубликаты не копятся; `ack` — только после успешной обработки.
+- Отладка на временном пути: `$env:NOTEBOOK_REMOTE_JOB='/tmp/job.json'; python -m src.journal.notebook_cli watch --dry-run`.
+- Откат на старую схему: `python -m src.journal.notebook_cli watch --poll 15`.
+
 ---
 
 ## Troubleshooting

@@ -8,6 +8,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -45,6 +47,34 @@ def _load_env() -> None:
 
 def _vps_host() -> str:
     return (os.environ.get("FREELANCE_VPS_HOST") or DEFAULT_VPS_HOST).strip()
+
+
+def _remote_job_path() -> str:
+    """Remote job file (NOTEBOOK_REMOTE_JOB override is used by tests/probes)."""
+    return (os.environ.get("NOTEBOOK_REMOTE_JOB") or REMOTE_JOB).strip()
+
+
+def _remote_job_done_path() -> str:
+    job = _remote_job_path()
+    return REMOTE_JOB_DONE if job == REMOTE_JOB else job + ".done"
+
+
+def _ssh_common_opts() -> list[str]:
+    """Keepalive-friendly non-interactive ssh options.
+
+    NOTE: ControlMaster/ControlPersist is NOT usable here: OpenSSH for Windows
+    9.5p2 fails with "getsockname failed: Not a socket" for AF_UNIX control
+    sockets (verified 2026-12-14). Instead the watcher keeps ONE long-lived ssh
+    session and streams jobs over it (see run_watch_stream), which removes the
+    per-poll SSH login entirely.
+    """
+    return [
+        "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+    ]
 
 
 def _run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -215,7 +245,7 @@ def _pull_job(local_path: Path) -> bool:
     if local_path.exists():
         local_path.unlink()
     proc = _run(
-        ["scp", f"{host}:{REMOTE_JOB}", str(local_path)],
+        ["scp", f"{host}:{_remote_job_path()}", str(local_path)],
         check=False,
     )
     if proc.returncode != 0:
@@ -229,12 +259,14 @@ def _pull_job(local_path: Path) -> bool:
 
 def _ack_job() -> None:
     host = _vps_host()
+    job = _remote_job_path()
+    done = _remote_job_done_path()
     script = (
-        f"if [ -f {REMOTE_JOB} ]; then "
-        f"mv -f {REMOTE_JOB} {REMOTE_JOB_DONE}; "
+        f"if [ -f {job} ]; then "
+        f"mv -f {job} {done}; "
         f"fi"
     )
-    proc = _run(["ssh", host, script], check=False)
+    proc = _run(["ssh", *_ssh_common_opts(), host, script], check=False)
     if proc.returncode != 0:
         logger.warning("ack_job_failed: %s", (proc.stderr or proc.stdout).strip())
 
@@ -333,6 +365,198 @@ def run_watch(*, poll_seconds: float = 15.0, apply: bool = True) -> None:
         time.sleep(poll_seconds)
 
 
+def _stream_script(job_path: str) -> str:
+    """Remote loop: PING heartbeat, or one base64 JOB frame per file version.
+
+    - base64 keeps the frame on a single line, so a partially written file can
+      never corrupt the stream (unlike byte-count framing);
+    - the file signature (inode-size-mtime) makes the loop send each job once,
+      so a slow client does not accumulate duplicate frames;
+    - size is re-checked after a short pause to avoid shipping a half-written file.
+    """
+    return (
+        "set -u\n"
+        "JOB='" + job_path + "'\n"
+        "LAST=''\n"
+        "while :; do\n"
+          '  if [ -f "$JOB" ]; then\n'
+          '    SIG=$(stat -c \'%i-%s-%Y\' "$JOB" 2>/dev/null || echo x)\n'
+          '    if [ "$SIG" != "$LAST" ]; then\n'
+          '      S1=$(wc -c < "$JOB" 2>/dev/null | tr -d " ")\n'
+          "      sleep 0.3\n"
+          '      S2=$(wc -c < "$JOB" 2>/dev/null | tr -d " ")\n'
+          '      if [ -n "$S2" ] && [ "$S1" = "$S2" ] && [ "$S2" -gt 0 ]; then\n'
+          "        printf 'JOB %s\\n' \"$S2\"\n"
+          '        base64 -w0 "$JOB" 2>/dev/null || base64 "$JOB" | tr -d "\\n"\n'
+          "        printf '\\nENDJOB\\n'\n"
+          '        LAST="$SIG"\n'
+          "      fi\n"
+          "    fi\n"
+          "    sleep 1\n"
+          "  else\n"
+          "    LAST=''\n"
+          "    printf 'PING\\n'\n"
+          "    sleep 2\n"
+          "  fi\n"
+          "done\n"
+    )
+
+
+
+def _consume_stream(
+    proc: subprocess.Popen[bytes],
+    *,
+    apply: bool,
+    state: dict[str, str] | None = None,
+) -> None:
+    """Read framed jobs from the long-lived ssh session and process them.
+
+    The remote loop re-sends the same job every second until it is acked, so a
+    payload that was already processed is only re-acked (no double sync).
+    """
+    if state is None:
+        state = {}
+    out = proc.stdout
+    if out is None:
+        return
+    while True:
+        line = out.readline()
+        if not line:
+            return
+        text = line.decode("utf-8", "replace").strip()
+        if not text:
+            continue
+        if text == "PING":
+            continue
+        if not text.startswith("JOB "):
+            logger.info("stream: %s", text[:200])
+            continue
+        try:
+            size = int(text[4:].strip())
+        except ValueError:
+            logger.warning("stream: bad size frame %r", text[:100])
+            return
+        blob_line = out.readline()
+        end = out.readline().decode("utf-8", "replace").strip()
+        if not blob_line or end != "ENDJOB":
+            logger.warning("stream: corrupted frame size=%s (reconnect)", size)
+            return
+        blob = blob_line.strip()
+        if not blob:
+            logger.info("stream: empty payload (file still being written), skip")
+            continue
+        try:
+            payload = base64.b64decode(blob, validate=False)
+            json.loads(payload.decode("utf-8"))
+        except Exception:
+            logger.warning("stream: undecodable payload (%s bytes), skip", len(blob))
+            continue
+
+        digest = hashlib.sha1(payload).hexdigest()
+        if state.get("acked") == digest:
+            logger.info("stream: job already acked (%s), re-ack", digest[:8])
+            _ack_job()
+            continue
+
+        local = LOCAL_JOB_DIR / "notebook_sync_request.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(payload)
+        print(
+            f"[{datetime.now(timezone.utc).isoformat()}] job received "
+            f"({size} bytes) -> sync"
+        )
+        try:
+            result = process_job_file(local, apply=apply)
+        except Exception:
+            logger.exception("job_processing_failed")
+            print("kept remote job (processing error)")
+            continue
+        fatal = any(
+            e.startswith("google_auth") or e.startswith("journal_read")
+            for e in result.errors
+        )
+        if fatal:
+            print("kept remote job (fatal error)")
+        else:
+            _ack_job()
+            state["acked"] = digest
+            print("ack: remote job -> .done.json")
+
+
+def _drain_stderr(proc: subprocess.Popen[bytes], sink: list[str]) -> None:
+    """Keep ssh stderr from filling the pipe and blocking the session."""
+    err = proc.stderr
+    if err is None:
+        return
+    for raw in err:
+        line = raw.decode("utf-8", "replace").strip()
+        if line:
+            sink.append(line)
+            logger.warning("ssh: %s", line)
+
+
+def run_watch_stream(*, apply: bool = True) -> None:
+    """Watch VPS job over ONE long-lived ssh session (no per-poll login).
+
+    Windows OpenSSH has no working ControlMaster, so a persistent session that
+    pushes PING/JOB frames replaces the old scp-every-15s loop: one TCP login
+    instead of ~5760 per day.
+    """
+    _load_env()
+    import threading
+
+    host = _vps_host()
+    job_path = _remote_job_path()
+    print(
+        "Watch-Notebook: streaming "
+        f"{host}:{job_path} over one ssh session (apply={apply}). Ctrl+C to stop."
+    )
+    LOCAL_JOB_DIR.mkdir(parents=True, exist_ok=True)
+    stream_state: dict[str, str] = {}
+    backoff = 2.0
+    while True:
+        cmd = ["ssh", *_ssh_common_opts(), host, _stream_script(job_path)]
+        logger.info("+ %s", " ".join(cmd[:8]) + " <stream script>")
+        started = time.monotonic()
+        stderr_lines: list[str] = []
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        drain = threading.Thread(
+            target=_drain_stderr, args=(proc, stderr_lines), daemon=True
+        )
+        drain.start()
+        try:
+            _consume_stream(proc, apply=apply, state=stream_state)
+        except KeyboardInterrupt:
+            print("watch stopped")
+            proc.kill()
+            return
+        except Exception:
+            logger.exception("stream_iteration_failed")
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        lived = time.monotonic() - started
+        if lived > 60:
+            backoff = 2.0
+        tail = stderr_lines[-1][:300] if stderr_lines else ""
+        print(
+            f"[{datetime.now(timezone.utc).isoformat()}] stream closed after "
+            f"{lived:.0f}s{': ' + tail if tail else ''} - reconnect in {backoff:.0f}s"
+        )
+        time.sleep(backoff)
+        backoff = min(30.0, backoff * 2)
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.journal.notebook_cli",
@@ -370,13 +594,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     watch_p = sub.add_parser(
         "watch",
-        help="Loop: scp job from VPS → sync --apply → TG report → ack",
+        help=(
+            "Loop: VPS job → sync --apply → TG report → ack. "
+            "Default: one long-lived ssh session (stream). "
+            "--poll N switches to the legacy scp poll loop."
+        ),
     )
     watch_p.add_argument(
         "--poll",
         type=float,
-        default=15.0,
-        help="Seconds between scp polls (default 15)",
+        default=None,
+        help=("Legacy scp polling: seconds between checks (e.g. 15). "
+              "Omit to use the streaming session (default)."),
+    )
+    watch_p.add_argument(
+        "--stream",
+        action="store_true",
+        help="Force the streaming session (default, same as omitting --poll)",
     )
     watch_p.add_argument(
         "--dry-run",
@@ -387,6 +621,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Redirected stdout/logs may use a legacy codepage (cp1251): a non-ASCII log
+    # line must never kill the watcher process.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -412,7 +653,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if result.errors else 0
 
     if args.command == "watch":
-        run_watch(poll_seconds=float(args.poll), apply=not args.dry_run)
+        apply = not args.dry_run
+        if args.poll is not None and not args.stream:
+            print(f"Watch-Notebook: legacy scp poll every {float(args.poll):.0f}s")
+            run_watch(poll_seconds=float(args.poll), apply=apply)
+        else:
+            run_watch_stream(apply=apply)
         return 0
 
     parser.error(f"unknown command {args.command}")

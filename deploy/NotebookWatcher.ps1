@@ -55,7 +55,9 @@ try {
     Write-Log "start supervisor pid=$PID python=$python"
 
     while ($true) {
-        Write-Log "launch: python -m src.journal.notebook_cli watch --poll 15"
+        # stream mode: ONE long-lived ssh session instead of scp every 15s
+        # (Windows OpenSSH has no working ControlMaster - see notebook_cli.py)
+        Write-Log "launch: python -m src.journal.notebook_cli watch"
         foreach ($f in @($OutLog, $ErrLog)) {
             if (Test-Path -LiteralPath $f) {
                 Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
@@ -63,7 +65,7 @@ try {
         }
         # stdout/stderr MUST be different files (Windows Start-Process limitation)
         $p = Start-Process -FilePath $python `
-            -ArgumentList "-m","src.journal.notebook_cli","watch","--poll","15" `
+            -ArgumentList "-m","src.journal.notebook_cli","watch" `
             -WorkingDirectory $RepoRoot `
             -WindowStyle Hidden `
             -RedirectStandardOutput $OutLog `
