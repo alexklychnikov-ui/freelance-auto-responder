@@ -79,6 +79,15 @@ class Settings(BaseSettings):
     min_gpt_score: int = 7
     budget_ceiling_price_multiplier: float = 2.0
     offer_price_competitive_factor: float = 0.8
+    # TBD/negotiable budgets: labor MVP ask instead of full-market fair
+    negotiable_mvp_pricing: bool = True
+    offer_pricing_mode: str = "hungry"  # hungry | normal
+    offer_hungry_factor: float = 0.65
+    offer_mvp_hourly_rate_rub: int = 3000
+
+    # Zerocoder curator profile (detect + dedicated prompts/gates)
+    curator_auto_detect: bool = True
+    curator_profile_enabled: bool = True
 
     quick_win_enabled: bool = True
     quick_win_min_score: int = 5
@@ -120,6 +129,7 @@ class Settings(BaseSettings):
     evidence_max_urls: int = 3
     evidence_timeout_seconds: float = 60.0
     evidence_recon_max_pages: int = 3
+    evidence_browser_fallback: bool = True
 
 
     kwork_login: str | None = None
@@ -143,6 +153,8 @@ class Settings(BaseSettings):
     yandex_inbox_mirror_enabled: bool = True
     yandex_inbox_seen_db: str = "data/yandex_inbox_seen.db"
     yandex_inbox_poll_seconds: int = 90
+    yandex_listing_pages: int = 5
+    yandex_drop_region: bool = True
 
     flru_storage_state: str = ""
     flru_max_daily_responses: int = 10

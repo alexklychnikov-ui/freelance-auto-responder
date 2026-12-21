@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from src.analyzer.design_mp_profile import is_design_mp_project
 from src.models import ProjectFull
 
 VERTICAL_TELEGRAM_AI = "telegram_ai"
@@ -11,6 +12,7 @@ VERTICAL_AUTOMATION_AI = "automation_ai"
 VERTICAL_INTEGRATION = "integration"
 VERTICAL_WEB_MVP = "web_mvp"
 VERTICAL_PARSING = "parsing"
+VERTICAL_DESIGN_MP = "design_mp"
 VERTICAL_GENERAL = "general"
 
 _BOT_TOKEN_RE = re.compile(
@@ -30,6 +32,10 @@ _SUGGESTED_TYPE_MAP: dict[str, str] = {
     "web-mvp": VERTICAL_WEB_MVP,
     "сайт": VERTICAL_WEB_MVP,
     "парсинг": VERTICAL_PARSING,
+    "дизайн мп": VERTICAL_DESIGN_MP,
+    "ai-изображения": VERTICAL_DESIGN_MP,
+    "ai изображения": VERTICAL_DESIGN_MP,
+    "ai-изображен": VERTICAL_DESIGN_MP,
 }
 
 VERTICAL_HINTS: dict[str, str] = {
@@ -72,6 +78,14 @@ VERTICAL_HINTS: dict[str, str] = {
         "- формат результата (Excel/CSV/JSON/БД)\n"
         "- объём и обновление данных\n"
         "- без лишних URL в тексте отклика"
+    ),
+    VERTICAL_DESIGN_MP: (
+        "Акценты Дизайн МП / AI-изображения:\n"
+        "- портфолио-first: кейсы CreateImage по нише ТЗ\n"
+        "- WB/Ozon карточки, lifestyle, нейрофото, аватары, YT-превью\n"
+        "- предложи образец/мок под задачу\n"
+        "- явно объём (слайды/кадры/варианты) за пилот\n"
+        "- без Python/бот/FastAPI стека в тексте"
     ),
     VERTICAL_GENERAL: "Держись ТЗ заказчика; не раздувай лишние акценты.",
 }
@@ -158,6 +172,8 @@ def resolve_response_vertical(
     score_or_type: Any = None,
 ) -> str:
     """Pick draft vertical id from suggested type or title+description keywords."""
+    if is_design_mp_project(project):
+        return VERTICAL_DESIGN_MP
     mapped = _normalize_suggested(_extract_suggested(score_or_type))
     if mapped is not None:
         return mapped

@@ -12,6 +12,7 @@ from src.adapters.kwork_pricing import (
     customer_expansion_hint_rub,
     ensure_budget_mismatch_note,
     extract_response_price_rub,
+    extract_tz_scope_volume,
     format_budget_mismatch_sentence,
     parse_budget_ceiling_rub,
     parse_desired_budget_rub,
@@ -20,6 +21,7 @@ from src.adapters.kwork_pricing import (
     prefer_response_price_when_no_budget,
     response_defers_price_or_days,
     response_has_budget_discuss_note,
+    round_rub_100,
     suggest_offer_price,
 )
 from src.models import ProjectFull
@@ -30,6 +32,30 @@ def test_apply_competitive_price() -> None:
     assert apply_competitive_price(28000, 0.8) == 22400
     assert apply_competitive_price(25000, 0.8) == 20000
     assert apply_competitive_price(400, 0.8) == 500
+
+
+def test_round_rub_100() -> None:
+    assert round_rub_100(4665) == 4700
+    assert round_rub_100(4649) == 4600
+    assert round_rub_100(500) == 500
+    assert round_rub_100(0) == 0
+
+
+def test_pick_listed_rounds_mix_to_100() -> None:
+    """Linear mix used to yield 4666/5776 — must land on *00."""
+    project = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="round-listed",
+        url="https://kwork.ru/projects/round-listed",
+        title="Bot",
+        full_description="",
+        desired_budget="до 4 000 ₽",
+        max_budget="до 10 000 ₽",
+    )
+    # lo=4000, target_hi=8440 → mix 0.15 → 4666 → 4700; mix 0.4 → 5776 → 5800
+    assert pick_listed_offer_price(project, fair=8440, mix=0.15) == 4700
+    assert pick_listed_offer_price(project, fair=8440, mix=0.4) == 5800
 
 
 def test_pick_commercial_price() -> None:
@@ -110,8 +136,12 @@ def test_no_budget_uses_fair_or_unknown() -> None:
         desired_budget=None,
         max_budget=None,
     )
-    assert pick_listed_offer_price(project, fair=0) == 0
-    assert pick_listed_offer_price(project, fair=45_000) == 45_000
+    # Legacy path when master switch off (Stage 2 default is MVP ask).
+    assert pick_listed_offer_price(project, fair=0, negotiable_mvp=False) == 0
+    assert (
+        pick_listed_offer_price(project, fair=45_000, negotiable_mvp=False)
+        == 45_000
+    )
     assert suggest_offer_price(project) == "0"
     assert _normalize_offer_price("", project) == "0"
     assert _normalize_offer_price("400", project) == "500"
@@ -174,6 +204,26 @@ def test_clamp_price_to_budget() -> None:
     )
     assert clamp_price_to_budget(30000, project) == 24000
     assert clamp_price_to_budget(5000, project) == 8000
+    # Mid-corridor odd amount rounds to *00 (above desired floor).
+    assert clamp_price_to_budget(8665, project) == 8700
+
+
+def test_clamp_rounds_under_odd_ceiling() -> None:
+    project = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="odd-ceil",
+        url="https://kwork.ru/projects/odd-ceil",
+        title="Script",
+        full_description="",
+        desired_budget=None,
+        max_budget="до 5 250 ₽",
+    )
+    # Nearest-up would be 5300; must floor to stay under 5250.
+    assert clamp_price_to_budget(6000, project) == 5200
+    assert clamp_price_to_budget(5249, project) == 5200
+    assert clamp_price_to_budget(4665, project) == 4700
+    assert clamp_price_to_budget(6000, project, form_max=5150) == 5100
 
 
 def test_clamp_respects_max_budget_when_desired_higher() -> None:
@@ -400,13 +450,15 @@ def test_customer_expansion_hint_hides_wild_fair() -> None:
         "fill_price": 13_000,
         "ratio": 11.0769,
     }
-    assert customer_expansion_hint_rub(wild) is None
+    expected = round_rub_100(int(round(144_000 * 0.65)))
+    assert expected == 93_600
+    assert customer_expansion_hint_rub(wild) == expected
     sentence = format_budget_mismatch_sentence(wild, seed="wild")
     assert "13 000" in sentence
-    assert "144" not in sentence
+    assert "93 600" in sentence
     assert "144 000" not in sentence
     assert response_has_budget_discuss_note(sentence)
-    assert "обсудим отдельно" in sentence.lower() or "расширение" in sentence.lower()
+    assert "ориентир от" in sentence.lower()
 
 
 def test_customer_expansion_hint_caps_at_max_ceiling() -> None:
@@ -417,11 +469,57 @@ def test_customer_expansion_hint_caps_at_max_ceiling() -> None:
         "max_ceiling": 30_000,
         "ratio": 11.0769,
     }
-    assert customer_expansion_hint_rub(gap) == 30_000
+    expected = round_rub_100(int(round(144_000 * 0.65)))
+    assert expected == 93_600
+    assert customer_expansion_hint_rub(gap) == expected
     sentence = format_budget_mismatch_sentence(gap, seed="cap")
-    assert "30 000" in sentence
-    assert "144" not in sentence
-    assert "ориентир от 30 000" in sentence
+    assert "93 600" in sentence
+    assert "144 000" not in sentence
+    assert "ориентир от 93 600" in sentence
+
+
+def test_example_budget_expansion_hint_uses_hungry_not_ceiling() -> None:
+    """Orientir = fair×0.65 for plain and example; form fill stays in corridor."""
+    example = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="3278145",
+        url="https://kwork.ru/projects/3278145",
+        title="Сложный AI-бот",
+        full_description=(
+            "Нужен бот с интеграциями.\n"
+            "ПО ЦЕНЕ ЖДЕМ предложение ОТ ВАС. ЦЕНА указана ДЛЯ примера."
+        ),
+        desired_budget="до 10 000 ₽",
+        max_budget="до 30 000 ₽",
+    )
+    plain = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="plain-cap",
+        url="https://kwork.ru/projects/plain-cap",
+        title="Сложный AI-бот",
+        full_description="Нужен бот с интеграциями.",
+        desired_budget="до 10 000 ₽",
+        max_budget="до 30 000 ₽",
+    )
+    expected = round_rub_100(int(round(200_000 * 0.65)))
+    assert expected == 130_000
+
+    gap_ex = budget_gap(200_000, example)
+    assert gap_ex is not None
+    assert gap_ex.get("example_budget") is True
+    assert gap_ex.get("max_ceiling") == 30_000
+    assert customer_expansion_hint_rub(gap_ex) == expected
+    assert int(gap_ex["fill_price"]) <= 30_000
+
+    gap_plain = budget_gap(200_000, plain)
+    assert gap_plain is not None
+    assert not gap_plain.get("example_budget")
+    assert customer_expansion_hint_rub(gap_plain) == expected
+    assert int(gap_plain["fill_price"]) <= 30_000
+    assert pick_listed_offer_price(example, fair=200_000) <= 30_000
+    assert pick_listed_offer_price(plain, fair=200_000) <= 30_000
 
 
 def test_format_budget_mismatch_sentence_has_scope_note() -> None:
@@ -434,6 +532,7 @@ def test_format_budget_mismatch_sentence_has_scope_note() -> None:
     sentence = format_budget_mismatch_sentence(gap, seed="soft-scope")
     assert "20 000" not in sentence
     assert "1 500" in sentence
+    assert "13 000" in sentence  # fair×0.65 orientir
     assert response_has_budget_discuss_note(sentence)
     assert "занижен" not in sentence.lower()
     assert "обсудить сумму" not in sentence.lower()
@@ -506,6 +605,7 @@ def test_ensure_budget_mismatch_note_appends_once() -> None:
     assert response_has_budget_discuss_note(out)
     assert "1 500" in out
     assert "20 000" not in out
+    assert "13 000" in out  # hungry orientir, not raw fair
     assert "занижен" not in out.lower()
     out2 = ensure_budget_mismatch_note(out, gap, seed="once")
     assert out2 == out.rstrip()
@@ -526,10 +626,10 @@ def test_ensure_rewrites_scary_fair_orientir() -> None:
     )
     assert response_has_budget_discuss_note(base) is True
     out = ensure_budget_mismatch_note(base, gap, seed="rewrite")
-    assert "144" not in out
-    assert "30 000" in out
+    assert "144 000" not in out
+    assert "93 600" in out
     assert response_has_budget_discuss_note(out)
-    assert "ориентир от 30 000" in out
+    assert "ориентир от 93 600" in out
 
 
 def test_budget_mismatch_issues_listed_not_fair_only() -> None:
@@ -571,6 +671,23 @@ def test_scope_note_needs_two_signals() -> None:
     repaired = ensure_budget_mismatch_note(single, gap, seed="signals")
     assert response_has_budget_discuss_note(repaired) is True
     assert "budget_mismatch:no_scope_note" not in budget_mismatch_issues(repaired, gap)
+
+
+def test_ensure_budget_mismatch_note_prefers_tz_volume() -> None:
+    gap = {
+        "ceiling": 500,
+        "fair_price": 15_000,
+        "fill_price": 500,
+        "ratio": 30.0,
+        "max_ceiling": 2000,
+    }
+    base = "Сделаю выгрузку контактов. Срок: 2 дн. Стоимость: от 500 ₽."
+    tz = "Нужно собрать 5000 контактов из каталога и выгрузить в Excel."
+    assert extract_tz_scope_volume(tz) == "5000 контактов"
+    out = ensure_budget_mismatch_note(base, gap, seed="vol", tz_text=tz)
+    assert "5000 контактов" in out
+    assert "пилот на" in out.lower() or "на 5000" in out
+    assert response_has_budget_discuss_note(out) is True
 
 
 def test_defer_skips_budget_mismatch_note() -> None:
@@ -624,3 +741,39 @@ def test_align_rewrites_mismatch_fill_only() -> None:
     assert "Стоимость — от 2 000 ₽" in out2
     assert "В бюджете заказа (2 000 ₽)" in out2
     assert "14 400" in out2
+
+
+def test_align_unifies_cena_ot_and_mismatch_fill() -> None:
+    body = (
+        "Соберу Telegram-сценарии. Цена от 5 200 ₽ за MVP с базовым сценарием.\n\n"
+        "В указанном бюджете (4 200 ₽) закрою основной сценарий по ТЗ. "
+        "Полный объём — ориентир от 5 600 ₽, если решите расширить."
+    )
+    out = align_response_commercials(body, price=5_200, delivery_days=None)
+    assert "Цена от 5 200" in out
+    assert "(5 200 ₽)" in out
+    assert "4 200" not in out
+    assert "5 600" in out
+    out2 = align_response_commercials(body, price=4_200, delivery_days=None)
+    assert "Цена от 4 200" in out2
+    assert "(4 200 ₽)" in out2
+    assert "5 200" not in out2
+    assert "5 600" in out2
+
+
+def test_align_unifies_mismatch_fill_single_newline() -> None:
+    body = (
+        "Соберу Telegram-сценарии. Цена от 5 200 ₽ за MVP с базовым сценарием.\n"
+        "В указанном бюджете (4 200 ₽) закрою основной сценарий по ТЗ. "
+        "Полный объём — ориентир от 5 600 ₽, если решите расширить."
+    )
+    out = align_response_commercials(body, price=5_200, delivery_days=None)
+    assert "Цена от 5 200" in out
+    assert "(5 200 ₽)" in out
+    assert "4 200" not in out
+    assert "5 600" in out
+    out2 = align_response_commercials(body, price=4_200, delivery_days=None)
+    assert "Цена от 4 200" in out2
+    assert "(4 200 ₽)" in out2
+    assert "5 200" not in out2
+    assert "5 600" in out2

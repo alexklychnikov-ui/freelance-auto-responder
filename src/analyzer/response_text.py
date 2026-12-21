@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 
+from src.analyzer.curator_profile import is_curator_project
 from src.analyzer.project_brief import build_project_brief, buyer_checklist_issues
 from src.models import ProjectFull
 
@@ -19,6 +20,8 @@ _GITHUB_URL_RE = re.compile(
     r"https?://(?:www\.)?github\.com/\S+|(?<![/\w])github\.com/[\w\-./]+",
     re.I,
 )
+_ANY_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
+_CURATOR_AT_HANDLE_RE = re.compile(r"(?<!\w)@[A-Za-z][\w_]{2,}\b")
 _PORTFOLIO_LINE_RE = re.compile(
     r"\n*портфолио\s*:\s*https?://\S+\s*$",
     re.I,
@@ -138,19 +141,72 @@ def strip_hallucinated_greeting(text: str, buyer_name: str | None) -> str:
     return (text or "").strip()
 
 
-def ensure_hello_greeting(text: str) -> str:
-    """Every response must start with «Здравствуйте!» (no buyer name prefix)."""
+def ensure_hello_greeting(
+    text: str,
+    *,
+    curator: bool = False,
+    buyer_name: str | None = None,
+) -> str:
+    """Normalize greeting.
+
+    Valid buyer_name → «{Name}, здравствуйте!».
+    Else curator → «Добрый день!»; Kwork → «Здравствуйте!».
+    Named hello without payload name is treated as hallucination and stripped.
+    """
     body = (text or "").strip()
+    name = greeting_buyer_name(buyer_name)
+    if name:
+        target = f"{name}, здравствуйте!"
+        named = _NAMED_HELLO_RE.match(body)
+        if named:
+            body = body[named.end() :].lstrip()
+        else:
+            body = _OTHER_GREETING_RE.sub("", body, count=1).lstrip()
+        if not body:
+            return target
+        return f"{target}\n{body}"
+
+    default_hello = "Добрый день!" if curator else "Здравствуйте!"
     if not body:
-        return "Здравствуйте!"
+        return default_hello
     named = _NAMED_HELLO_RE.match(body)
     if named:
         body = body[named.end() :].lstrip()
+    if curator:
+        greet = re.match(
+            r"^(здравствуйте|добрый день)\s*[!.,]?\s*",
+            body,
+            re.I,
+        )
+        if greet:
+            word = greet.group(1).lower()
+            rest = body[greet.end() :].lstrip()
+            hello = "Здравствуйте!" if word.startswith("здрав") else "Добрый день!"
+            if not rest:
+                return hello
+            return f"{hello}\n{rest}"
+        if not body:
+            return default_hello
+        return f"{default_hello}\n{body}"
     body = _OTHER_GREETING_RE.sub("", body, count=1).lstrip()
     if not body:
         return "Здравствуйте!"
-    # Own paragraph so later paragraphizer keeps greeting separate.
     return f"Здравствуйте!\n{body}"
+
+
+def strip_all_urls(text: str) -> str:
+    """Hard-strip any http(s)/www URLs (curator policy)."""
+    cleaned = _ANY_URL_RE.sub("", text or "")
+    cleaned = re.sub(r"[^\S\n]{2,}", " ", cleaned)
+    return clean_link_strip_collateral(cleaned)
+
+
+def strip_curator_forbidden(text: str) -> str:
+    """Strip URLs and @handles that must never ship in curator replies."""
+    cleaned = strip_all_urls(text)
+    cleaned = _CURATOR_AT_HANDLE_RE.sub("", cleaned)
+    cleaned = re.sub(r"[^\S\n]{2,}", " ", cleaned)
+    return clean_link_strip_collateral(cleaned)
 
 
 _BUYER_NOISE = frozenset(
@@ -176,7 +232,22 @@ _BUYER_NOISE = frozenset(
         "login",
         "customer",
         "author",
+        "ооо",
+        "зао",
+        "оао",
+        "пао",
+        "ао",
+        "ип",
+        "нко",
+        "клиент",
+        "компания",
+        "фирма",
     }
+)
+
+_BUYER_ORG_PREFIX_RE = re.compile(
+    r"^(ооо|зао|оао|пао|ао|ип|нко)(\s|$|\.|\"|«)",
+    re.I,
 )
 
 # Self / account chrome mistaken for buyer (Yandex cab menu, etc.)
@@ -207,7 +278,30 @@ def buyer_first_name(buyer: str | None) -> str | None:
     if not name or name.lower() in {"неизвестно", "unknown", "-", "—"}:
         return None
     name = re.split(r"[·|•,/]", name, maxsplit=1)[0].strip()
-    token = name.split()[0].strip()
+    if _BUYER_ORG_PREFIX_RE.match(name):
+        return None
+    token = name.split()[0].strip().strip("\"'«»")
+    if len(token) < 2 or not re.search(r"[А-ЯЁA-Z]", token, re.I):
+        return None
+    if token.lower() in _BUYER_NOISE:
+        return None
+    if re.fullmatch(r"\d+", token):
+        return None
+    if re.fullmatch(r"[\d\W_]+", token, re.U):
+        return None
+    return token
+
+
+def greeting_buyer_name(buyer_name: str | None) -> str | None:
+    """Validate a payload first-name for greeting use (not a raw buyer dump)."""
+    raw = (buyer_name or "").strip()
+    if not raw:
+        return None
+    if len(raw) < 2 or len(raw) > 40:
+        return None
+    if _BUYER_ORG_PREFIX_RE.match(raw):
+        return None
+    token = raw.split()[0].strip().strip("\"'«»")
     if len(token) < 2 or not re.search(r"[А-ЯЁA-Z]", token, re.I):
         return None
     if token.lower() in _BUYER_NOISE:
@@ -239,7 +333,11 @@ def unescape_literal_newlines(text: str) -> str:
     return raw
 
 
-_HELLO_ONLY_RE = re.compile(r"^здравствуйте\s*[!.]?$", re.I)
+_HELLO_ONLY_RE = re.compile(
+    r"^(?:(?:[А-ЯЁA-Z][\w\-]*(?:\s+[А-ЯЁA-Z][\w\-]*)?),\s*)?здравствуйте\s*[!.]?$"
+    r"|^добрый день\s*[!.]?$",
+    re.I,
+)
 _COMMERCIAL_LINE_RE = re.compile(
     r"^(?:стоимость|срок|цен[аы])\s*[—\-–:]",
     re.I,
@@ -374,13 +472,33 @@ def diversify_mini_proof(text: str, *, seed: str | None = None) -> str:
 
 
 _YANDEX_USLUGI_MAX_CHARS = 1000
+_KWORK_MAX_CHARS = 2000
+_CURATOR_MAX_CHARS = 1200
+_PLATFORM_MAX_CHARS: dict[str, int] = {
+    "yandex_uslugi": _YANDEX_USLUGI_MAX_CHARS,
+    "kwork": _KWORK_MAX_CHARS,
+}
+_PRICE_OR_TERM_RE = re.compile(
+    r"(?:стоимость|цена|срок|\d[\d\s]{0,12}\s*(?:₽|руб)|"
+    r"(?:\d+)\s*(?:дн\.?|день|дня|дней))",
+    re.I,
+)
 
 
-def clamp_yandex_response_length(text: str, limit: int = _YANDEX_USLUGI_MAX_CHARS) -> str:
-    """Hard cap for Яндекс Услуги form (1000 chars incl. spaces/newlines)."""
+def _trim_at_word(text: str, limit: int) -> str:
+    """Cut to limit without splitting a word when possible."""
     body = text or ""
     if len(body) <= limit:
         return body
+    cut = body[:limit].rstrip()
+    if limit < len(body) and body[limit].isalnum() and cut and cut[-1].isalnum():
+        sp = cut.rfind(" ")
+        if sp >= int(limit * 0.5):
+            cut = cut[:sp]
+    return cut.rstrip()
+
+
+def _trim_paragraph_aware(body: str, limit: int) -> str:
     cut = body[:limit]
     floor = int(limit * 0.55)
     for sep in ("\n\n", "\n"):
@@ -391,7 +509,63 @@ def clamp_yandex_response_length(text: str, limit: int = _YANDEX_USLUGI_MAX_CHAR
         idx = cut.rfind(sep)
         if idx >= floor:
             return cut[: idx + 1].rstrip()
-    return cut.rstrip()
+    return _trim_at_word(body, limit)
+
+
+def clamp_response_length(text: str, limit: int) -> str:
+    """Hard cap for platform form limits; keep hello + price/срок + CTA when possible."""
+    body = text or ""
+    if len(body) <= limit:
+        return body
+
+    paragraphs = [p for p in re.split(r"\n\s*\n+", body.strip()) if p.strip()]
+    if len(paragraphs) >= 2:
+        first = paragraphs[0]
+        middle = paragraphs[1:-1]
+        keep_tail = [paragraphs[-1]]
+        while middle and _PRICE_OR_TERM_RE.search(middle[-1]):
+            keep_tail.insert(0, middle.pop())
+
+        while True:
+            parts = [first, *middle, *keep_tail]
+            candidate = "\n\n".join(parts)
+            if len(candidate) <= limit:
+                return candidate
+            if middle:
+                # Drop fluff closest to the price/CTA block first.
+                middle.pop()
+                continue
+            break
+
+        sep = "\n\n"
+        tail = sep.join(keep_tail)
+        room = limit - len(sep) - len(tail)
+        if room >= 40:
+            head = _trim_at_word(first, room)
+            if head:
+                return f"{head}{sep}{tail}"
+
+    return _trim_paragraph_aware(body, limit)
+
+
+def clamp_yandex_response_length(text: str, limit: int = _YANDEX_USLUGI_MAX_CHARS) -> str:
+    """Hard cap for Яндекс Услуги form (1000 chars incl. spaces/newlines)."""
+    return clamp_response_length(text, limit)
+
+
+def normalize_ai_tells(text: str) -> str:
+    """Strip AI-tell em/en dashes and leading bullet markers from response text."""
+    body = text or ""
+    body = re.sub(r"(срок\w*)\s*[—–]\s*", r"\1: ", body, flags=re.I)
+    body = re.sub(
+        r"(стоимост\w*|цен\w*)\s*[—–]\s*",
+        r"\1: ",
+        body,
+        flags=re.I,
+    )
+    body = body.replace("\u2014", "-").replace("\u2013", "-")
+    body = re.sub(r"(?m)^(\s*)[•●]\s*", r"\1", body)
+    return body
 
 
 def finalize_response_text(text: str, project: ProjectFull | None = None) -> str:
@@ -400,17 +574,28 @@ def finalize_response_text(text: str, project: ProjectFull | None = None) -> str
     cleaned = strip_github_links(cleaned)
     cleaned = strip_portfolio_footer(cleaned)
     cleaned = clean_link_strip_collateral(cleaned)
-    cleaned = ensure_hello_greeting(cleaned)
+    curator = bool(project is not None and is_curator_project(project))
+    if curator:
+        cleaned = strip_curator_forbidden(cleaned)
+    name = buyer_first_name(project.buyer) if project is not None else None
+    cleaned = ensure_hello_greeting(cleaned, curator=curator, buyer_name=name)
     seed = None
     if project is not None:
         seed = f"{project.platform}:{project.project_id}"
-    cleaned = diversify_mini_proof(cleaned, seed=seed)
+    if not curator:
+        cleaned = diversify_mini_proof(cleaned, seed=seed)
     if project is not None:
         cleaned = ensure_response_paragraphs(cleaned)
+    cleaned = normalize_ai_tells(cleaned)
     # Keep leading indent (красная строка) on the first paragraph.
     cleaned = cleaned.rstrip()
-    if project is not None and project.platform == "yandex_uslugi":
-        cleaned = clamp_yandex_response_length(cleaned)
+    if project is not None:
+        if curator:
+            cleaned = clamp_response_length(cleaned, _CURATOR_MAX_CHARS)
+        else:
+            max_chars = _PLATFORM_MAX_CHARS.get(project.platform)
+            if isinstance(max_chars, int):
+                cleaned = clamp_response_length(cleaned, max_chars)
     return cleaned
 
 def kwork_compliance_issues(text: str) -> list[str]:

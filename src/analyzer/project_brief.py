@@ -34,8 +34,27 @@ _CHECKLIST_HEADER_RE = re.compile(
     r")",
     re.I,
 )
-_CHECKLIST_ITEM_RE = re.compile(r"^\s*\d+[\.\):\-]\s*(.+)", re.MULTILINE)
-_NUMBERED_MARKER_RE = re.compile(r"\d+[\.\)\:]\s*")
+# Require whitespace after marker so decimals like «3.17» are not checklist items.
+_CHECKLIST_ITEM_RE = re.compile(r"^\s*\d+[\.\):\-]\s+(.+)", re.MULTILINE)
+_NUMBERED_MARKER_RE = re.compile(r"\d+[\.\)\:]\s+")
+_DECIMAL_ONLY_LINE_RE = re.compile(r"^\s*\d+\.\d+\s*$")
+_ATTACHMENT_BLOCK_RE = re.compile(
+    r"^--- Вложение: .+? ---$.*?(?=^--- Вложение: |\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_IMAGE_NAME_RE = re.compile(
+    r"(?i)\b(?:[\w.\-]+\.(?:jpg|jpeg|png|webp)|IMG_[\w.\-]*)\b"
+)
+_ASKS_FOR_REFS_RE = re.compile(
+    r"(?:"
+    r"(?:пришл(?:ите|ёшь|ете|и)|скинь(?:те)?|нужн\w*)"
+    r"[^.!?\n]{0,48}?"
+    r"(?:референс|пример\w*\s+фото|фото\s+пример)"
+    r"|референсн\w*\s+фото"
+    r"|3\s*[-–—]\s*5\s+референс"
+    r")",
+    re.I,
+)
 _MAX_NUMBERED_ITEMS = 15
 _POST_LAUNCH_ITEM_RE = re.compile(r"расход|после запуска|хостинг|абонент|saas", re.I)
 _HOSTING_COST_RE = re.compile(r"хостинг|vps|сервер|домен|подписк|saas|абонент", re.I)
@@ -65,6 +84,44 @@ def build_project_brief(project: ProjectFull) -> str:
     return title
 
 
+def _strip_attachment_blocks(text: str) -> str:
+    """Drop ``--- Вложение: … ---`` OCR/extract blocks before checklist parse."""
+    if not text or "--- Вложение:" not in text:
+        return text or ""
+    stripped = _ATTACHMENT_BLOCK_RE.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", stripped).strip()
+
+
+def _brief_for_questions(project: ProjectFull) -> str:
+    return _strip_attachment_blocks(build_project_brief(project))
+
+
+def count_image_attachments(text: str) -> int:
+    """Count image filenames / IMG_* markers in brief (incl. attachment headers)."""
+    if not text:
+        return 0
+    found = {m.group(0).lower() for m in _IMAGE_NAME_RE.finditer(text)}
+    return len(found)
+
+
+def project_has_image_attachments(project: ProjectFull) -> bool:
+    return count_image_attachments(build_project_brief(project)) > 0
+
+
+def asks_for_reference_photos(response: str) -> bool:
+    return bool(_ASKS_FOR_REFS_RE.search(response or ""))
+
+
+def _is_valid_checklist_item(cleaned: str) -> bool:
+    if not cleaned:
+        return False
+    if cleaned.isdigit() or _DECIMAL_ONLY_LINE_RE.match(cleaned):
+        return False
+    if len(cleaned) < 3 and not re.search(r"[A-Za-zА-Яа-яЁё]", cleaned):
+        return False
+    return True
+
+
 def _extract_inline_numbered_items(section: str) -> list[str]:
     """Numbered items on one line (optionally after a leading colon)."""
     s = (section or "").strip()
@@ -81,7 +138,7 @@ def _extract_inline_numbered_items(section: str) -> list[str]:
     for i, marker in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(s)
         cleaned = _clean_checklist_item(s[marker.end() : end])
-        if cleaned:
+        if _is_valid_checklist_item(cleaned):
             items.append(cleaned)
         if len(items) >= _MAX_NUMBERED_ITEMS:
             break
@@ -99,11 +156,15 @@ def _extract_numbered_block(text: str, *, start_at: int = 0) -> list[str]:
             if items:
                 break
             continue
+        if _DECIMAL_ONLY_LINE_RE.match(stripped):
+            if started:
+                break
+            continue
         # Same-line list: «: 1. … 2. …» or «1. … 2. …» on one line.
         inline = _extract_inline_numbered_items(stripped)
         if len(inline) >= 2:
             return inline[:_MAX_NUMBERED_ITEMS]
-        if not started and inline and re.match(r"^:?\s*\d+[\.\)\:]", stripped):
+        if not started and inline and re.match(r"^:?\s*\d+[\.\)\:]\s+", stripped):
             items.extend(inline)
             started = True
             if len(items) >= _MAX_NUMBERED_ITEMS:
@@ -113,7 +174,7 @@ def _extract_numbered_block(text: str, *, start_at: int = 0) -> list[str]:
         if match:
             started = True
             cleaned = _clean_checklist_item(match.group(1))
-            if cleaned:
+            if _is_valid_checklist_item(cleaned):
                 items.append(cleaned)
             if len(items) >= _MAX_NUMBERED_ITEMS:
                 break
@@ -147,7 +208,7 @@ def _extract_colon_list_items(text: str, *, start_at: int) -> list[str]:
             continue
         if items and len(s) > 120:
             break
-        if len(s) >= 3:
+        if _is_valid_checklist_item(s):
             items.append(s)
         if len(items) >= _MAX_NUMBERED_ITEMS:
             break
@@ -179,7 +240,7 @@ def checklist_rule_for_question(item: str) -> ChecklistRule | None:
 
 def extract_numbered_questions(project: ProjectFull) -> list[str]:
     """All consecutive numbered items from the first numbered block in the brief."""
-    text = build_project_brief(project)
+    text = _brief_for_questions(project)
     if not text:
         return []
     return _extract_numbered_block(text)
@@ -187,7 +248,7 @@ def extract_numbered_questions(project: ProjectFull) -> list[str]:
 
 def extract_buyer_questions(project: ProjectFull) -> list[str]:
     """Buyer Q&A items: after checklist header if present, else first numbered block."""
-    text = build_project_brief(project)
+    text = _brief_for_questions(project)
     if not text:
         return []
     header = _CHECKLIST_HEADER_RE.search(text)
@@ -202,7 +263,7 @@ def extract_buyer_questions(project: ProjectFull) -> list[str]:
 
 
 def extract_buyer_checklist(project: ProjectFull) -> list[str]:
-    text = build_project_brief(project)
+    text = _brief_for_questions(project)
     if not _CHECKLIST_HEADER_RE.search(text):
         return []
     return extract_buyer_questions(project)
@@ -291,6 +352,12 @@ def extract_tz_facts(project: ProjectFull) -> list[str]:
     if checklist:
         facts.append(
             "Заказчик просит в отклике явно указать: " + "; ".join(checklist[:6])
+        )
+    n_imgs = count_image_attachments(text)
+    if n_imgs:
+        facts.append(
+            f"В заказе уже прикреплены фото-референсы ({n_imgs} шт) — "
+            "не просить прислать референсы/примеры фото."
         )
     if re.search(
         r"без\s+онлайн[- ]?оплат|оформление\s+заявки\s+без|заявк\w*\s+менеджер",

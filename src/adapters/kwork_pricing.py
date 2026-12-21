@@ -10,6 +10,11 @@ DESIRED_GAP_RATIO = 1.2
 LISTED_PRICE_MIX = 0.15
 
 
+def round_rub_100(value: int) -> int:
+    """Nearest 100 ₽ — avoid AI-looking endings like 4665."""
+    return int(round(int(value or 0) / 100.0) * 100)
+
+
 def apply_competitive_price(
     price: int,
     factor: float = 0.8,
@@ -17,7 +22,7 @@ def apply_competitive_price(
     min_price: int = MIN_OFFER_PRICE_RUB,
 ) -> int:
     """Scale price down for competitiveness; round to nearest 100; keep floor."""
-    scaled = int(round(int(price or 0) * float(factor) / 100) * 100)
+    scaled = round_rub_100(int(round(int(price or 0) * float(factor))))
     return max(int(min_price), scaled)
 
 
@@ -145,7 +150,20 @@ def clamp_price_to_budget(
             result = min(result, form_max)
         if ceiling is not None:
             result = min(result, ceiling)
-    return result
+
+    caps = [c for c in (ceiling, form_max) if c is not None]
+    hard_cap = min(caps) if caps else None
+    rounded = round_rub_100(result)
+    if hard_cap is not None and rounded > hard_cap:
+        # Stay within ceiling/form max: previous hundred, not nearest-up.
+        rounded = (int(hard_cap) // 100) * 100
+    if rounded < MIN_OFFER_PRICE_RUB:
+        if hard_cap is not None and hard_cap < MIN_OFFER_PRICE_RUB:
+            return max(1, int(hard_cap))
+        rounded = MIN_OFFER_PRICE_RUB
+        if hard_cap is not None:
+            rounded = min(rounded, hard_cap)
+    return rounded
 
 
 def format_rub_amount(value: int) -> str:
@@ -218,20 +236,51 @@ def pick_listed_offer_price(
     form_min: int | None = None,
     form_max: int | None = None,
     mix: float | None = None,
+    negotiable_mvp: bool | None = None,
+    negotiable_params: object | None = None,
 ) -> int:
     """Price in the order corridor, near желаемый — never default to допустимый max.
 
     ``mix`` (0..1) walks from желаемый toward min(fair, ceiling).
     Default ``LISTED_PRICE_MIX``; large parse catalogs pass a higher mix.
+
+    When budget is TBD/negotiable and ``NEGOTIABLE_MVP_PRICING`` is on, use
+    labor-based MVP ask (hungry clamp) instead of full-market ``fair``.
     """
     price_mix = LISTED_PRICE_MIX if mix is None else max(0.0, min(1.0, float(mix)))
     desired = parse_desired_budget_rub(project)
     amounts = _budget_amounts(project)
     hi = parse_budget_ceiling_rub(project)
     lo = desired if desired is not None else (min(amounts) if amounts else None)
-    if lo is None and hi is None:
+    from src.adapters.negotiable_pricing import (
+        compute_negotiable_mvp_ask,
+        is_negotiable_budget,
+        negotiable_params_from_settings,
+    )
+
+    params = negotiable_params  # type: ignore[assignment]
+    if params is None:
+        params = negotiable_params_from_settings()
+    enabled = (
+        bool(negotiable_mvp)
+        if negotiable_mvp is not None
+        else bool(getattr(params, "enabled", True))
+    )
+    # Form «Стоимость»: corridor when digits exist; labor-MVP only for true TBD.
+    use_negotiable = (
+        enabled and is_negotiable_budget(project) and lo is None and hi is None
+    )
+    if use_negotiable or (lo is None and hi is None):
         if fair <= 0:
             return 0
+        if use_negotiable:
+            ask = compute_negotiable_mvp_ask(
+                project, fair=int(fair or 0), params=params  # type: ignore[arg-type]
+            )
+            if ask > 0:
+                return clamp_price_to_budget(
+                    int(ask), project, form_min=form_min, form_max=form_max
+                )
         base = int(fair)
     else:
         if lo is None:
@@ -271,6 +320,8 @@ def budget_gap(
     corridor price (near desired), not max ceiling. ``max_ceiling`` = допустимый.
     ``form_max`` is a fallback ceiling only when project has no listed ceiling.
     """
+    from src.adapters.negotiable_pricing import is_example_listed_budget
+
     desired = parse_desired_budget_rub(project)
     project_ceiling = parse_budget_ceiling_rub(project)
     max_ceiling = project_ceiling
@@ -278,6 +329,7 @@ def budget_gap(
         max_ceiling = int(form_max)
     listed = desired if desired is not None else max_ceiling
     fair = int(fair_price or 0)
+    example = is_example_listed_budget(project)
     if listed is None or fair <= 0:
         return None
     above_desired = (
@@ -303,25 +355,28 @@ def budget_gap(
         ),
         "max_ceiling": int(max_ceiling) if max_ceiling is not None else None,
         "desired": int(desired) if desired is not None else None,
+        "example_budget": example,
     }
 
 
 def customer_expansion_hint_rub(gap: dict) -> int | None:
-    """Soft customer-facing expansion orientir; hide wild fair outliers."""
+    """Soft customer-facing expansion orientir = fair × hungry (not max_ceiling).
+
+    Form fill stays in corridor separately; text orientir may exceed допустимый.
+    """
     fair = int(gap.get("fair_price") or 0)
     fill = int(gap.get("fill_price") or gap.get("ceiling") or 0)
-    max_c_raw = gap.get("max_ceiling")
-    max_c = int(max_c_raw) if max_c_raw is not None else None
     if fair <= 0 or fill <= 0:
         return None
-    if max_c is not None:
-        hint = min(fair, max_c)
-        if hint <= int(fill * 1.15):
-            return None
+    from src.adapters.negotiable_pricing import negotiable_params_from_settings
+
+    factor = float(negotiable_params_from_settings().hungry_factor or 0.65)
+    if factor <= 0:
+        factor = 0.65
+    hint = round_rub_100(int(round(fair * factor)))
+    if hint > int(fill * 1.15):
         return hint
-    if fair > int(fill * 3):
-        return None
-    return min(fair, int(fill * 2.5))
+    return None
 
 
 _MISMATCH_WITH_HINT: tuple[str, ...] = (
@@ -385,10 +440,47 @@ def _pick_mismatch_variant(variants: tuple[str, ...], *, seed: str | None, fill:
     return variants[idx]
 
 
-def format_budget_mismatch_sentence(gap: dict, *, seed: str | None = None) -> str:
+_TZ_SCOPE_VOLUME_RE = re.compile(
+    r"(?P<num>\d[\d\s\u00a0]{0,8})\s*"
+    r"(?P<unit>контакт\w*|запис\w*|страниц\w*|экран\w*|таблиц\w*|строк\w*|лид\w*|штук|шт\.?)",
+    flags=re.IGNORECASE,
+)
+
+
+def extract_tz_scope_volume(tz_text: str | None) -> str | None:
+    """Concrete volume phrase from TZ when present (e.g. «5000 контактов»)."""
+    if not tz_text:
+        return None
+    match = _TZ_SCOPE_VOLUME_RE.search(tz_text)
+    if not match:
+        return None
+    num = re.sub(r"[\s\u00a0]+", "", match.group("num"))
+    if not num.isdigit():
+        return None
+    return f"{num} {match.group('unit')}"
+
+
+def format_budget_mismatch_sentence(
+    gap: dict,
+    *,
+    seed: str | None = None,
+    scope_volume: str | None = None,
+) -> str:
     listed = int(gap.get("fill_price") or gap["ceiling"])
     fill = format_rub_amount(listed)
     hint = customer_expansion_hint_rub(gap)
+    volume = (scope_volume or "").strip()
+    if volume:
+        if hint is not None:
+            return (
+                f"В бюджете заказа ({fill} ₽) сделаю пилот на {volume} по ТЗ. "
+                f"Полный объём оценим после проверки этого объёма "
+                f"(ориентир от {format_rub_amount(hint)} ₽)."
+            )
+        return (
+            f"В бюджете заказа ({fill} ₽) сделаю пилот на {volume} по ТЗ. "
+            "Полный объём оценим после проверки этого объёма."
+        )
     if hint is not None:
         tmpl = _pick_mismatch_variant(
             _MISMATCH_WITH_HINT, seed=seed, fill=fill, hint=hint
@@ -445,6 +537,7 @@ _DEFER_PRICE_DAYS_RE = re.compile(
 _ASKING_PRICE_RE = re.compile(
     r"(?P<label>"
     r"(?:\b(?:стоимост\w*|цен\w*)(?:\s+[^\n\d—\-–:₽]{1,48}?)?\s*[—\-–:]\s*(?:от\s*)?)"
+    r"|(?:\b(?:стоимост\w*|цен\w*)\s+от\s+)"
     r"|(?:в\s+стоимость\s+)"
     r")"
     r"(?P<amount>\d(?:[\d\s\u00a0]*\d)?)\s*(?P<unit>₽|руб\.?)",
@@ -562,14 +655,20 @@ def _join_prefix_note_suffix(prefix: str, note: str, suffix: str) -> str:
 
 
 def _normalize_mismatch_note_block(
-    body: str, gap: dict, *, seed: str | None = None
+    body: str,
+    gap: dict,
+    *,
+    seed: str | None = None,
+    scope_volume: str | None = None,
 ) -> str | None:
     """Replace trailing mismatch / scary fair orientir with soft sentence.
 
     Always keep text outside the replaced block (prefix AND suffix). Old code
     dropped suffix when the scope note sat at the start → stub-only responses.
     """
-    note = format_budget_mismatch_sentence(gap, seed=seed)
+    note = format_budget_mismatch_sentence(
+        gap, seed=seed, scope_volume=scope_volume
+    )
     block_m = None
     for m in _MISMATCH_BLOCK_RE.finditer(body):
         block_m = m
@@ -615,7 +714,11 @@ def _normalize_mismatch_note_block(
 
 
 def ensure_budget_mismatch_note(
-    text: str, gap: dict | None, *, seed: str | None = None
+    text: str,
+    gap: dict | None,
+    *,
+    seed: str | None = None,
+    tz_text: str | None = None,
 ) -> str:
     """Append or normalize soft scope sentence when gap present."""
     if not gap:
@@ -623,9 +726,14 @@ def ensure_budget_mismatch_note(
     body = (text or "").rstrip()
     if response_defers_price_or_days(body):
         return body
-    note = format_budget_mismatch_sentence(gap, seed=seed)
+    scope_volume = extract_tz_scope_volume(tz_text)
+    note = format_budget_mismatch_sentence(
+        gap, seed=seed, scope_volume=scope_volume
+    )
     if response_has_budget_discuss_note(body):
-        rewritten = _normalize_mismatch_note_block(body, gap, seed=seed)
+        rewritten = _normalize_mismatch_note_block(
+            body, gap, seed=seed, scope_volume=scope_volume
+        )
         if rewritten is None:
             return body
         # Guard: never collapse a full draft into the note alone.
@@ -674,17 +782,6 @@ def align_response_commercials(
     formatted = format_rub_amount(asking) if asking > 0 else ""
     head, tail = _split_mismatch_tail(body)
 
-    if asking > 0 and tail:
-        fill_m = _MISMATCH_FILL_RE.search(tail)
-        if fill_m:
-            fill_val = _amount_int(fill_m.group("amount"))
-            if fill_val is not None and fill_val != asking:
-                tail = (
-                    tail[: fill_m.start("amount")]
-                    + formatted
-                    + tail[fill_m.end("amount") :]
-                )
-
     if asking > 0:
         fair_spans = [
             (m.start("amount"), m.end("amount"))
@@ -730,6 +827,15 @@ def align_response_commercials(
             head = f"{head.rstrip()}\n{srok_line}" if head else srok_line
 
     out = f"{head.rstrip()}{tail}" if tail else head.rstrip()
+    if asking > 0:
+        for fill_m in reversed(list(_MISMATCH_FILL_RE.finditer(out))):
+            fill_val = _amount_int(fill_m.group("amount"))
+            if fill_val is not None and fill_val != asking:
+                out = (
+                    out[: fill_m.start("amount")]
+                    + formatted
+                    + out[fill_m.end("amount") :]
+                )
     return out
 
 

@@ -8,6 +8,22 @@ from src.evidence.models import EvidenceBundle, EvidenceFact, EvidenceSource
 from src.evidence.specificity import detect_generic_action_opener
 
 _HTTP_URL_RE = re.compile(r"https?://[^\s<>\")\]]+", re.I)
+
+# Explicit probe-limit disclosure for failed/partial site recon.
+_SITE_PROBE_DISCLOSURE_RE = re.compile(
+    r"антибот|cloudflare|защит|динамик|js|spa|"
+    r"не\s+удалось\s+открыть|не\s+открыл|недоступ|таймаут|dns|"
+    r"не\s+проверил|после\s+проб|разведк|доступн\w*\s+сайт",
+    re.IGNORECASE,
+)
+_SITE_PROBE_BUDGET_RE = re.compile(
+    r"бюджет|оценк|после\s+провер|после\s+проб|уточн",
+    re.IGNORECASE,
+)
+_SITE_PROBE_TECH_RE = re.compile(
+    r"антибот|cloudflare|динамик|статич|html|js",
+    re.IGNORECASE,
+)
 def _inspect_near_host_pattern(host: str) -> str:
     """Host must be the inspect object — not merely nearby in the sentence."""
     escaped = re.escape(host)
@@ -131,6 +147,89 @@ def compact_verified_evidence(
             for s in parsed.sources
         ],
     }
+
+
+def _has_verified_source(bundle: EvidenceBundle) -> bool:
+    return any(s.status == "verified" for s in bundle.sources)
+
+
+def _site_probe_attempted_unverified(bundle: EvidenceBundle) -> bool:
+    """True when evidence was required/attempted but no source is verified."""
+    attempted = (
+        bundle.required
+        or bool(bundle.sources)
+        or bundle.status in ("failed", "partial")
+    )
+    if not attempted:
+        return False
+    return not _has_verified_source(bundle)
+
+
+def compact_site_probe(
+    bundle: EvidenceBundle | dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Failed/empty verified evidence summary for GPT — forces disclose, not invent."""
+    parsed = _as_bundle(bundle)
+    if parsed is None:
+        return None
+    if eligible_facts(parsed):
+        return None
+    if not _site_probe_attempted_unverified(parsed):
+        return None
+    error_codes = [s.error_code for s in parsed.sources if s.error_code]
+    return {
+        "status": parsed.status,
+        "required": parsed.required,
+        "error_codes": error_codes,
+        "input_refs": [s.input_ref for s in parsed.sources],
+        "sources": [
+            {
+                "id": s.id,
+                "role": s.role,
+                "status": s.status,
+                "input_ref": s.input_ref,
+                "error_code": s.error_code,
+            }
+            for s in parsed.sources
+        ],
+        "warnings": list(parsed.warnings)[:5],
+        "disclosure_required": True,
+        "hint": (
+            "Site probe failed or unverified. Explicitly say you could not open "
+            "the site yet; antibot/dynamics unknown; budget/estimate after probe. "
+            "Never claim a successful visit."
+        ),
+    }
+
+
+def site_probe_disclosure_issues(
+    response: str,
+    project_text: str,
+    bundle: EvidenceBundle | dict[str, Any] | None,
+) -> list[str]:
+    """For site-recon/parsing: force probe-limit (and budget) disclosure in reply."""
+    # Lazy: evidence package ↔ project_brief ↔ models cycle via evidence.__init__
+    from src.analyzer.project_brief import is_site_recon_task
+
+    if not is_site_recon_task(project_text or ""):
+        return []
+    parsed = _as_bundle(bundle)
+    if parsed is None:
+        return []
+
+    text = response or ""
+    issues: list[str] = []
+
+    if _site_probe_attempted_unverified(parsed):
+        if not _SITE_PROBE_DISCLOSURE_RE.search(text):
+            issues.append("evidence:site_probe_undisclosed")
+        if not _SITE_PROBE_BUDGET_RE.search(text):
+            issues.append("evidence:site_probe_no_budget_caveat")
+        return issues
+
+    if _has_verified_source(parsed) and not _SITE_PROBE_TECH_RE.search(text):
+        issues.append("evidence:site_probe_no_tech_note")
+    return issues
 
 
 def evidence_usage_issues(

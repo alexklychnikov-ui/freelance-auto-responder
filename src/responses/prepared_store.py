@@ -79,6 +79,13 @@ class PreparedResponse:
             if raw_evidence is not None
             else None
         )
+        raw_days = data.get("delivery_days", 14)
+        try:
+            delivery_days = 14 if raw_days is None else int(raw_days)
+        except (TypeError, ValueError):
+            delivery_days = 14
+        raw_price = data.get("price")
+        price = "" if raw_price is None else str(raw_price)
         return cls(
             platform=data["platform"],
             source_key=data["source_key"],
@@ -88,8 +95,8 @@ class PreparedResponse:
             project=ProjectFull.model_validate(data["project"]),
             score=GptScoreResult.model_validate(data["score"]),
             response_text=data["response_text"],
-            price=data["price"],
-            delivery_days=int(data.get("delivery_days", 14)),
+            price=price,
+            delivery_days=delivery_days,
             payment_method=data.get("payment_method", "Целиком, когда заказ выполнен"),
             prepared_at=datetime.fromisoformat(data["prepared_at"]),
             journal_exported=bool(data.get("journal_exported", False)),
@@ -130,7 +137,7 @@ class PreparedResponseStore:
                 items.append(
                     PreparedResponse.from_dict(json.loads(path.read_text(encoding="utf-8")))
                 )
-            except (json.JSONDecodeError, ValueError, KeyError):
+            except (json.JSONDecodeError, ValueError, KeyError, TypeError):
                 logger.warning("prepared_corrupt file=%s", path.name)
         return items
 

@@ -13,10 +13,13 @@ from src.analyzer.response_pipeline import (
     DEFAULT_LOGIC_CRITIC_PROMPT,
     DRAFT_SYSTEM_PROMPT,
     EXPERT_REVIEWER_PROMPT,
+    HUMANIZE_SYSTEM_PROMPT,
+    HUMAN_VOICE_DRAFT_RULES,
     LOGIC_CRITIC_PROMPT,
     MSG_DONE,
     MSG_DRAFT,
     MSG_EXPERT,
+    MSG_HUMANIZE,
     MSG_LOGIC,
     MSG_REVISE,
     ResponsePipeline,
@@ -102,14 +105,29 @@ SAMPLE_DRAFT = (
 )
 
 
-def test_bare_hello_required_named_banned() -> None:
+def _is_humanize_call(*, system: str, user: dict) -> bool:
+    return system == HUMANIZE_SYSTEM_PROMPT or (
+        isinstance(user, dict) and "draft" in user and "instruction" in user
+    )
+
+
+def _passthrough_humanize(user: dict) -> str:
+    return str(user.get("draft") or "")
+
+
+def test_bare_hello_required_named_from_payload() -> None:
     assert "opener:missing_hello" in soft_banned_issues("Сделаю бота под ваши заявки за 5 дней.")
     bare = "Здравствуйте! Сделаю бота под ваши заявки за 5 дней."
     assert not any(i.startswith("opener:missing") for i in soft_banned_issues(bare))
     named = "Ирина, здравствуйте! Сделаю бота под ваши заявки за 5 дней."
+    # Hallucinated name (no payload) still banned
     assert "opener:named_hello_instead_of_bare" in soft_banned_issues(named)
+    # Payload name → named hello allowed
+    assert soft_banned_issues(named, buyer_name="Ирина") == []
     assert _buyer_first_name("Ирина · 80%") == "Ирина"
     assert _buyer_first_name(None) is None
+    assert _buyer_first_name("ООО Ромашка") is None
+    assert _buyer_first_name("Заказчик") is None
 
 
 def test_soft_banned_sobery_opener_and_cta() -> None:
@@ -266,6 +284,8 @@ def test_pipeline_happy_path_one_draft(monkeypatch: pytest.MonkeyPatch) -> None:
         model: str | None = None,
     ):
         nonlocal drafts
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         drafts += 1
         return SAMPLE_DRAFT
 
@@ -298,6 +318,7 @@ def test_pipeline_happy_path_one_draft(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Сделаю Telegram-бота" in out
     assert drafts == 1
     assert texts[0] == MSG_DRAFT
+    assert MSG_HUMANIZE in texts
     assert MSG_LOGIC in texts
     assert MSG_EXPERT in texts
     assert MSG_DONE in texts
@@ -317,6 +338,8 @@ def test_pipeline_critic_fail_then_pass(monkeypatch: pytest.MonkeyPatch) -> None
         model: str | None = None,
     ):
         nonlocal drafts
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         drafts += 1
         return SAMPLE_DRAFT + f" v{drafts}"
 
@@ -374,6 +397,8 @@ def test_pipeline_expert_revise_then_pass(monkeypatch: pytest.MonkeyPatch) -> No
         model: str | None = None,
     ):
         nonlocal drafts
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         drafts += 1
         return SAMPLE_DRAFT + f" e{drafts}"
 
@@ -429,6 +454,8 @@ def test_pipeline_max_cycles_returns_best(monkeypatch: pytest.MonkeyPatch) -> No
         model: str | None = None,
     ):
         nonlocal drafts
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         drafts += 1
         return SAMPLE_DRAFT + f" lim{drafts}"
 
@@ -476,6 +503,8 @@ async def test_generate_with_progress_async(monkeypatch: pytest.MonkeyPatch) -> 
         temperature: float = 0.75,
         model: str | None = None,
     ):
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         return SAMPLE_DRAFT
 
     def fake_json(
@@ -511,7 +540,7 @@ async def test_generate_with_progress_async(monkeypatch: pytest.MonkeyPatch) -> 
         _project(buyer="Ирина"), "ctx", notify=notify, threaded=False
     )
     assert out
-    assert msgs == [MSG_DRAFT, MSG_LOGIC, MSG_EXPERT, MSG_DONE]
+    assert msgs == [MSG_DRAFT, MSG_HUMANIZE, MSG_LOGIC, MSG_EXPERT, MSG_DONE]
 
 
 def test_gpt_generator_banned_retry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -529,6 +558,8 @@ def test_gpt_generator_banned_retry(monkeypatch: pytest.MonkeyPatch) -> None:
         temperature: float = 0.75,
         model: str | None = None,
     ):
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         drafts.append(json.dumps(user, ensure_ascii=False))
         if len(drafts) == 1 and not user.get("feedback"):
             return "Добрый день! С удовольствием помогу с вашим проектом."
@@ -595,9 +626,18 @@ def test_platform_policy_kwork_preserved_in_payload() -> None:
     payload = pipe._build_draft_payload(_project(), "ctx")
     assert payload["platform"] == "kwork"
     assert payload["platform_policy"]["policy_id"] == "kwork"
+    assert payload["platform_policy"]["max_chars"] == 2000
     assert any(
         "Здравствуйте" in rule for rule in payload["platform_policy"]["required_rules"]
     )
+
+
+def test_platform_policy_kwork_max_chars_2000() -> None:
+    from src.analyzer.response_pipeline import _platform_policy
+
+    assert _platform_policy("kwork")["max_chars"] == 2000
+    assert "4–6 предложений" in DRAFT_SYSTEM_PROMPT or "4-6 предложений" in DRAFT_SYSTEM_PROMPT
+    assert "~800–1200" in DRAFT_SYSTEM_PROMPT or "800–1200" in DRAFT_SYSTEM_PROMPT
 
 
 def test_platform_policy_yandex_has_1000_limit() -> None:
@@ -606,6 +646,22 @@ def test_platform_policy_yandex_has_1000_limit() -> None:
     assert payload["platform"] == "yandex_uslugi"
     assert payload["platform_policy"]["policy_id"] == "yandex_uslugi"
     assert payload["platform_policy"]["max_chars"] == 1000
+
+
+def test_kwork_over_2000_chars_too_long() -> None:
+    project = _project()
+    bloated = (
+        "Здравствуйте!\n\n"
+        + ("Сделаю бота на aiogram с заявками и админкой. " * 80)
+        + "\n\nСтоимость 25000 ₽, срок 7 дней."
+    )
+    assert len(bloated) > 2000
+    forced = force_logic_fail_for_questions(
+        bloated, project, verdict="pass", missing=[]
+    )
+    assert "too_long" in forced
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    assert "too_long" in pipe._local_issues(bloated, project)
 
 
 def test_platform_policy_non_kwork_relaxed_requirements(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -638,6 +694,215 @@ def test_platform_policy_non_kwork_relaxed_requirements(monkeypatch: pytest.Monk
     assert result["verdict"] == "pass"
 
 
+def test_draft_prompts_include_human_voice_rules() -> None:
+    assert "ГОЛОС (АНТИ-ИИ)" in HUMAN_VOICE_DRAFT_RULES
+    assert "кроме того" in HUMAN_VOICE_DRAFT_RULES
+    assert "не просто X, а Y" in HUMAN_VOICE_DRAFT_RULES
+    assert "оптимально идти" in HUMAN_VOICE_DRAFT_RULES
+    assert "задел под" in HUMAN_VOICE_DRAFT_RULES
+    assert "длинное тире" in HUMAN_VOICE_DRAFT_RULES or "«—»" in HUMAN_VOICE_DRAFT_RULES
+    assert "«•»" in HUMAN_VOICE_DRAFT_RULES
+    for prompt in (DRAFT_SYSTEM_PROMPT, DEFAULT_DRAFT_SYSTEM_PROMPT):
+        assert HUMAN_VOICE_DRAFT_RULES in prompt
+        assert "ГОЛОС (АНТИ-ИИ)" in prompt
+        assert "кроме того" in prompt
+        assert "seamless" in prompt
+        assert "объём или артефакт" in prompt or "пилот" in prompt.lower()
+        assert "Один срок на весь MVP" in prompt
+    assert HUMANIZE_SYSTEM_PROMPT
+    assert "СОХРАНИ" in HUMANIZE_SYSTEM_PROMPT or "сохрани" in HUMANIZE_SYSTEM_PROMPT.lower()
+    assert "ЗАПРЕЩЕНО" in HUMANIZE_SYSTEM_PROMPT
+    assert HUMAN_VOICE_DRAFT_RULES in HUMANIZE_SYSTEM_PROMPT
+    assert "ритм" in HUMANIZE_SYSTEM_PROMPT
+    assert "«—»" in HUMANIZE_SYSTEM_PROMPT or "замени" in HUMANIZE_SYSTEM_PROMPT.lower()
+
+
+def test_local_issues_stage_deliverable_and_timeline() -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    project = _project()
+    bad = (
+        "Здравствуйте! Сделаю выгрузку. "
+        "Срок: 5 дней. Также обещаю за 2 дня."
+    )
+    issues = pipe._local_issues(bad, project)
+    assert "timeline_conflict" in issues
+    pilot_bad = "Здравствуйте! Сделаю пилот за 500 ₽. Срок: 2 дн."
+    assert "stage_deliverable_missing" in pipe._local_issues(pilot_bad, project)
+    good = (
+        "Здравствуйте! Пилот: 200 контактов за 500 ₽, "
+        "полный объём после проверки. Срок: 2 дн."
+    )
+    ok = pipe._local_issues(good, project)
+    assert "stage_deliverable_missing" not in ok
+    assert "timeline_conflict" not in ok
+
+
+def test_local_issues_asks_for_existing_refs() -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    project = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="3277893",
+        url="https://kwork.ru/projects/3277893/view",
+        title="Баннеры",
+        full_description=(
+            "Нужны баннеры.\n\n"
+            "--- Вложение: IMG_45890.jpg ---\n[референс-фото]\n\n"
+            "--- Вложение: photo_2.jpg ---\n[референс-фото]\n"
+        ),
+        desired_budget="от 5000",
+    )
+    asking = (
+        "Здравствуйте! Сделаю баннеры. Срок: 3 дн. Стоимость от 8000 ₽. "
+        "Если пришлете 3-5 референсных фото - быстрее попаду в стиль."
+    )
+    issues = pipe._local_issues(asking, project)
+    assert "attachments:asks_for_existing_refs" in issues
+    ok = (
+        "Здравствуйте! Опираюсь на уже приложенные фото, сделаю баннеры в том же стиле. "
+        "Срок: 3 дн. Стоимость от 8000 ₽. Напишите, с какого формата начать."
+    )
+    assert "attachments:asks_for_existing_refs" not in pipe._local_issues(ok, project)
+
+
+def test_local_issues_site_probe_undisclosed() -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    project = ProjectFull(
+        platform="yandex_uslugi",
+        source_key="yandex_manual",
+        project_id="abf0e2bd",
+        url="https://uslugi.yandex.ru/order/abf0e2bd",
+        title="Разработать парсер",
+        full_description="Необходимо разработать парсер с сайта Zakupki.gov",
+        desired_budget="до 20000",
+    )
+    pipe._last_evidence = EvidenceBundle(
+        status="failed",
+        required=True,
+        sources=[
+            EvidenceSource(
+                id="s1",
+                kind="url",
+                role="data_source",
+                input_ref="https://zakupki.gov.ru/",
+                status="unavailable",
+                error_code="timeout",
+            )
+        ],
+    )
+    silent = (
+        "Здравствуйте!\n"
+        "Соберу парсер закупок под выгрузку.\n"
+        "Срок: 7 дн. Стоимость: от 20 000 ₽."
+    )
+    issues = pipe._local_issues(silent, project)
+    assert "evidence:site_probe_undisclosed" in issues
+    assert "evidence:site_probe_no_budget_caveat" in issues
+
+    payload: dict = {}
+    pipe._attach_evidence_payload(payload, pipe._last_evidence)
+    assert "verified_evidence" not in payload
+    assert payload.get("site_probe", {}).get("disclosure_required") is True
+
+
+def test_humanize_preserves_price_and_hello(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    humanize_calls = 0
+
+    def fake_text(
+        *,
+        system: str,
+        user: dict,
+        project_id: str,
+        temperature: float = 0.75,
+        model: str | None = None,
+    ):
+        nonlocal humanize_calls
+        if _is_humanize_call(system=system, user=user):
+            humanize_calls += 1
+            draft = str(user.get("draft") or "")
+            return draft.replace(
+                "каталог, форма и уведомление",
+                "каталог + форма + пинг менеджеру",
+                1,
+            )
+        return SAMPLE_DRAFT
+
+    def fake_json(
+        *,
+        system: str,
+        user: dict,
+        project_id: str,
+        temperature: float = 0.2,
+        model: str | None = None,
+    ):
+        if "ExpertReviewer" in system:
+            return {
+                "verdict": "pass",
+                "score": 9,
+                "feedback": "ok",
+                "must_fix": [],
+            }
+        return {
+            "verdict": "pass",
+            "issues": [],
+            "missing": [],
+            "style_notes": "ok",
+        }
+
+    monkeypatch.setattr(pipe, "_openai_text", fake_text)
+    monkeypatch.setattr(pipe, "_openai_json", fake_json)
+    out = pipe.generate(_project(), "ctx")
+    assert humanize_calls == 1
+    assert "Здравствуйте!" in out
+    assert "20 000" in out
+    assert "каталог + форма + пинг менеджеру" in out
+
+
+def test_humanize_fallback_on_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+
+    def fake_text(
+        *,
+        system: str,
+        user: dict,
+        project_id: str,
+        temperature: float = 0.75,
+        model: str | None = None,
+    ):
+        if _is_humanize_call(system=system, user=user):
+            return ""
+        return SAMPLE_DRAFT
+
+    def fake_json(
+        *,
+        system: str,
+        user: dict,
+        project_id: str,
+        temperature: float = 0.2,
+        model: str | None = None,
+    ):
+        if "ExpertReviewer" in system:
+            return {
+                "verdict": "pass",
+                "score": 9,
+                "feedback": "ok",
+                "must_fix": [],
+            }
+        return {
+            "verdict": "pass",
+            "issues": [],
+            "missing": [],
+            "style_notes": "ok",
+        }
+
+    monkeypatch.setattr(pipe, "_openai_text", fake_text)
+    monkeypatch.setattr(pipe, "_openai_json", fake_json)
+    out = pipe.generate(_project(), "ctx")
+    assert "Сделаю Telegram-бота" in out
+    assert "20 000" in out
+
+
 def test_platform_prompt_selection_kwork_and_default(monkeypatch: pytest.MonkeyPatch) -> None:
     pipe = ResponsePipeline(_settings(), http_client=MagicMock())
     systems_text: list[str] = []
@@ -652,6 +917,8 @@ def test_platform_prompt_selection_kwork_and_default(monkeypatch: pytest.MonkeyP
         model: str | None = None,
     ):
         systems_text.append(system)
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         return SAMPLE_DRAFT
 
     def fake_json(
@@ -682,6 +949,7 @@ def test_platform_prompt_selection_kwork_and_default(monkeypatch: pytest.MonkeyP
 
     pipe.generate(_project(), "ctx")
     assert systems_text[0] == DRAFT_SYSTEM_PROMPT
+    assert HUMANIZE_SYSTEM_PROMPT in systems_text
     assert systems_json[0] == LOGIC_CRITIC_PROMPT
     assert systems_json[1] == EXPERT_REVIEWER_PROMPT
 
@@ -694,6 +962,7 @@ def test_platform_prompt_selection_kwork_and_default(monkeypatch: pytest.MonkeyP
         "ctx",
     )
     assert systems_text[0] == DEFAULT_DRAFT_SYSTEM_PROMPT
+    assert HUMANIZE_SYSTEM_PROMPT in systems_text
     assert systems_json[0] == DEFAULT_LOGIC_CRITIC_PROMPT
     assert systems_json[1] == DEFAULT_EXPERT_REVIEWER_PROMPT
 
@@ -1083,10 +1352,11 @@ def _evidence_bundle_for_pipeline(*, gov_status: str = "unavailable") -> Evidenc
 
 _EVIDENCE_GOOD_DRAFT = (
     "Здравствуйте!\n"
-    "По лоту 184729 вижу цену 1 250 000 ₽ — нужен поиск и выдача документов без ЛК.\n"
-    "Сделаю MVP поиска по извещению и вложениям под структуру ГИС.\n"
-    "Срок — 10–14 дней. Стоимость — от 32 700 ₽.\n"
-    "Если подход ок — напишите, согласуем старт."
+    "По лоту 184729 вижу цену 1 250 000 ₽ - нужен поиск и выдача документов без ЛК.\n"
+    "Сделаю MVP: отчёт поиска по извещению и вложениям под структуру ГИС.\n"
+    "Страница статическая, HTML, антибот пока не мешает.\n"
+    "Срок: 10–14 дн. Стоимость: от 32 700 ₽.\n"
+    "Если подход ок - напишите, согласуем старт."
 )
 
 
@@ -1103,6 +1373,8 @@ def test_pipeline_no_evidence_happy_path_one_draft(monkeypatch: pytest.MonkeyPat
         model: str | None = None,
     ):
         nonlocal drafts
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         drafts += 1
         assert "verified_evidence" not in user
         return SAMPLE_DRAFT
@@ -1319,6 +1591,8 @@ def _text_by_generation(texts: list[str], models: list[str | None] | None = None
         temperature: float = 0.75,
         model: str | None = None,
     ):
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         if temperature != 0.9:
             state["gen"] += 1
             if models is not None:
@@ -1448,7 +1722,8 @@ def test_budget_scope_note_repaired_without_spending_cycle(
     out = pipe.generate(
         _project(), "ctx", budget_mismatch=_BUDGET_GAP, progress=msgs.append
     )
-    assert "основной сценарий" in out.lower()
+    low = out.lower()
+    assert any(s in low for s in ("основной сценарий", "mvp", "базовый сценарий"))
     assert logic_calls == 1
     assert not any(m.startswith("🔄") for m in msgs)
     assert MSG_DONE in msgs
@@ -1582,6 +1857,8 @@ def _capture_step_payloads(
         temperature: float = 0.75,
         model: str | None = None,
     ):
+        if _is_humanize_call(system=system, user=user):
+            return _passthrough_humanize(user)
         payloads.setdefault("draft", user)
         return SAMPLE_DRAFT
 

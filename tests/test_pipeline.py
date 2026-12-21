@@ -3,10 +3,11 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from src.adapters.kwork_auth import KworkAuthError
 from src.adapters.yandex_uslugi import YandexSubmittedOffer
 from src.config import Settings
 from src.models import GptScoreResult, OfferTerms, PendingOffer, ProjectFull, ProjectPreview
@@ -38,6 +39,9 @@ def settings(tmp_path: Path) -> Settings:
         flru_inbox_seen_db=str(tmp_path / "flru_inbox_seen.db"),
         yandex_inbox_mirror_enabled=False,
         yandex_inbox_seen_db=str(tmp_path / "yandex_inbox_seen.db"),
+        kwork_fast_scan_enabled=False,
+        yandex_early_scan_enabled=False,
+        flru_early_scan_enabled=False,
         _env_file=None,
     )
 
@@ -708,6 +712,15 @@ async def test_journal_confirm_writes_excel(
     assert saved is not None
     assert saved.journal_confirmed is True
     assert saved.journal_exported is True
+    orch.review_service.tg_bot.notify.assert_called()
+    notify_text = " ".join(
+        str(c.args[0]) for c in orch.review_service.tg_bot.notify.await_args_list
+    )
+    assert "Kwork" in notify_text
+    assert "не удалось снять текст отклика" in notify_text
+    assert "черновик" in notify_text
+    assert "skip" in notify_text
+    assert "999" in notify_text
     from openpyxl import load_workbook
 
     wb = load_workbook(settings.response_journal)
@@ -773,6 +786,102 @@ async def test_journal_confirm_uses_kwork_platform_text(
     assert "Edited offer text from Kwork form" in cell
     assert "AI ONLY DRAFT" not in cell
     assert "8800" in cell
+
+
+def test_journal_keep_prepared_reason_truncated_and_longer() -> None:
+    prepared = "x" * 400
+    assert (
+        PipelineOrchestrator._journal_keep_prepared_reason(
+            prepared, "preview\nПоказать весь текст"
+        )
+        == "truncated"
+    )
+    assert (
+        PipelineOrchestrator._journal_keep_prepared_reason(prepared, "y" * 100)
+        == "longer"
+    )
+    assert (
+        PipelineOrchestrator._journal_keep_prepared_reason(prepared, "z" * 300)
+        is None
+    )
+    assert (
+        PipelineOrchestrator._journal_keep_prepared_reason("short", "tiny") is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_journal_confirm_flru_keeps_prepared_when_scrape_shorter(
+    settings: Settings, score: GptScoreResult
+) -> None:
+    from src.adapters.flru import FlruSubmittedOffer
+    from src.responses.prepared_store import PreparedResponse, PreparedResponseStore
+    from openpyxl import load_workbook
+    from unittest.mock import MagicMock
+
+    flru_id = "5532291"
+    project = ProjectFull(
+        platform="flru",
+        source_key="flru_orders",
+        project_id=flru_id,
+        url=f"https://www.fl.ru/projects/{flru_id}/",
+        title="FL dispatcher bot",
+        full_description="desc",
+    )
+    orch, _ = _make_orchestrator(
+        settings, previews=[], project_full=project, score=score
+    )
+    store = PreparedResponseStore(
+        Path(settings.database_path).parent / "prepared"
+    )
+    orch.prepared_store = store
+    prepared_text = (
+        "Здравствуйте! Полный prepared-отклик про диспетчеризацию и Битрикс24. "
+        + ("детали " * 40)
+    )
+    item = PreparedResponse(
+        platform="flru",
+        source_key="flru_orders",
+        project_id=flru_id,
+        url=project.url,
+        title=project.title,
+        project=project,
+        score=score,
+        response_text=prepared_text,
+        price="45000",
+        delivery_days=7,
+    )
+    store.save(item)
+
+    callback = MagicMock()
+    callback.answer = AsyncMock()
+    orch.review_service.tg_bot.mark_journal_confirmed = AsyncMock()
+    orch.review_service.tg_bot.notify = AsyncMock()
+    truncated = (
+        "Здравствуйте! Короткий превью.\nПоказать весь текст"
+    )
+    orch._fetch_flru_submitted_offer = MagicMock(
+        return_value=FlruSubmittedOffer(
+            description=truncated,
+            price="45000",
+            delivery_days=7,
+            ok=True,
+        )
+    )
+
+    await orch.handle_journal_confirm(
+        "flru", "flru_orders", flru_id, callback
+    )
+
+    saved = store.load("flru", "flru_orders", flru_id)
+    assert saved is not None
+    assert saved.response_text == prepared_text
+    assert "Показать весь текст" not in saved.response_text
+
+    wb = load_workbook(settings.response_journal)
+    cell = str(wb.active.cell(row=2, column=9).value or "")
+    assert "Полный prepared-отклик" in cell
+    assert "Показать весь текст" not in cell
+    wb.close()
 
 
 @pytest.mark.asyncio
@@ -1158,8 +1267,10 @@ async def test_prepare_budget_gap_from_desired_only_shows_ceiling_in_tg(
     notify_text = " ".join(
         str(c.args[0]) for c in orch.review_service.tg_bot.notify.await_args_list
     )
-    assert "потолок" in notify_text.lower()
+    assert "В отклике MVP" in notify_text
     assert "1 500" in notify_text or "1500" in notify_text.replace(" ", "")
+    assert "25 000" in notify_text or "25000" in notify_text.replace(" ", "")
+    assert "рынок" in notify_text.lower()
 
 
 @pytest.mark.asyncio
@@ -1188,3 +1299,41 @@ async def test_process_manual_kwork_project_skips_score_gate(
 
     assert result["outcome"] == "notified"
     orch.review_service.tg_bot.send_review_card.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_kwork_inbox_auth_fail_notifies_immediately_then_throttles(
+    settings: Settings, project_full: ProjectFull, score: GptScoreResult
+) -> None:
+    settings.kwork_inbox_mirror_enabled = True
+    orch, _ = _make_orchestrator(
+        settings, previews=[], project_full=project_full, score=score
+    )
+    orch.review_service.tg_bot.notify = AsyncMock()
+
+    with patch(
+        "src.pipeline.orchestrator.poll_kwork_inbox",
+        AsyncMock(side_effect=KworkAuthError("session dead")),
+    ):
+        first = await orch.poll_kwork_inbox()
+        second = await orch.poll_kwork_inbox()
+
+    assert first["errors"] == 1
+    assert second["errors"] == 1
+    orch.review_service.tg_bot.notify.assert_awaited_once()
+    notify_text = str(orch.review_service.tg_bot.notify.await_args.args[0])
+    assert "Kwork inbox" in notify_text
+    assert "kwork_inbox" in notify_text
+    assert "session dead" in notify_text
+
+    orch._ops_alert_at["kwork_inbox"] = 0.0
+    with patch(
+        "src.pipeline.orchestrator.poll_kwork_inbox",
+        AsyncMock(side_effect=RuntimeError("inbox boom")),
+    ):
+        third = await orch.poll_kwork_inbox()
+
+    assert third["errors"] == 1
+    assert orch.review_service.tg_bot.notify.await_count == 2
+    second_text = str(orch.review_service.tg_bot.notify.await_args.args[0])
+    assert "inbox boom" in second_text

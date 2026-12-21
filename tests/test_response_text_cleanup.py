@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import re
+
 from src.adapters.kwork import _strip_stage_title_leakage
 from src.analyzer.response_text import (
     clean_link_strip_collateral,
     diversify_mini_proof,
     ensure_hello_greeting,
     finalize_response_text,
+    normalize_ai_tells,
     payment_mismatch_issues,
     strip_github_links,
     strip_portfolio_footer,
@@ -138,9 +141,26 @@ def test_keep_real_buyer_greeting() -> None:
     project = _project("бот").model_copy(update={"buyer": "Ирина · 80%"})
     text = "Ирина, здравствуйте! Сделаю бота под заявки. Срок — 5 дней."
     out = finalize_response_text(text, project)
-    assert out.lstrip().startswith("Здравствуйте!")
-    assert "Ирина, здравствуйте!" not in out
-    assert out.startswith("    Здравствуйте!")
+    assert out.lstrip().startswith("Ирина, здравствуйте!")
+    assert out.startswith("    Ирина, здравствуйте!")
+
+
+def test_named_hello_from_buyer_igor() -> None:
+    project = _project("бот").model_copy(update={"buyer": "Игорь"})
+    text = "Сделаю бота под заявки. Срок: 5 дней."
+    out = finalize_response_text(text, project)
+    assert out.lstrip().startswith("Игорь, здравствуйте!")
+
+
+def test_empty_buyer_curator_dobry_den() -> None:
+    from src.analyzer.response_text import ensure_hello_greeting
+
+    assert ensure_hello_greeting("Текст.", curator=True, buyer_name=None).startswith(
+        "Добрый день!"
+    )
+    assert ensure_hello_greeting(
+        "Текст.", curator=True, buyer_name="Игорь"
+    ).startswith("Игорь, здравствуйте!")
 
 
 def test_buyer_first_name_rejects_ui_noise() -> None:
@@ -148,6 +168,11 @@ def test_buyer_first_name_rejects_ui_noise() -> None:
 
     assert buyer_first_name("Чаты") is None
     assert buyer_first_name("Ирина · 80%") == "Ирина"
+    assert buyer_first_name("ООО Ромашка") is None
+    assert buyer_first_name("Заказчик") is None
+    assert buyer_first_name("12") is None
+    assert buyer_first_name("") is None
+    assert buyer_first_name("А") is None
 
 
 def test_reject_self_account_dump_as_buyer() -> None:
@@ -174,7 +199,17 @@ def test_reject_self_account_dump_as_buyer() -> None:
 def test_ensure_hello_greeting_idempotent() -> None:
     assert ensure_hello_greeting("Сделаю бота.") == "Здравствуйте!\nСделаю бота."
     assert ensure_hello_greeting("Здравствуйте! Уже есть.") == "Здравствуйте!\nУже есть."
+    # No payload name → strip hallucinated named hello
     assert ensure_hello_greeting("Ирина, здравствуйте! Текст.") == "Здравствуйте!\nТекст."
+    # Payload name → keep / force named hello
+    assert (
+        ensure_hello_greeting("Ирина, здравствуйте! Текст.", buyer_name="Ирина")
+        == "Ирина, здравствуйте!\nТекст."
+    )
+    assert (
+        ensure_hello_greeting("Здравствуйте! Текст.", buyer_name="Игорь")
+        == "Игорь, здравствуйте!\nТекст."
+    )
 
 
 def test_finalize_breaks_wall_into_blank_line_paragraphs() -> None:
@@ -243,3 +278,57 @@ def test_finalize_clamps_yandex_to_1000_chars() -> None:
     out = finalize_response_text(para, project)
     assert len(out) <= 1000
     assert "Здравствуйте" in out
+
+
+def test_normalize_ai_tells_strips_emdash_and_bullets() -> None:
+    raw = (
+        "Срок — 5 дн.\n"
+        "Стоимость — от 5 000 ₽.\n"
+        "• Сбор заявок\n"
+        "● Отчёт в Excel\n"
+        "Диапазон 1–2 дня ок."
+    )
+    out = normalize_ai_tells(raw)
+    assert "—" not in out
+    assert "•" not in out
+    assert "●" not in out
+    assert "Срок: 5 дн." in out
+    assert "Стоимость: от 5 000 ₽." in out
+    assert out.splitlines()[2].startswith("Сбор")
+    assert "1-2 дня" in out
+
+
+def test_finalize_strips_emdash_and_bullets() -> None:
+    text = (
+        "Здравствуйте!\n\n"
+        "Сделаю парсер.\n\n"
+        "• Выгрузка CSV\n\n"
+        "Срок — 3 дн. Стоимость — 3 000 ₽."
+    )
+    out = finalize_response_text(text, _project("парсер"))
+    assert "—" not in out
+    assert "•" not in out
+    assert "Срок: 3 дн." in out
+
+
+def test_finalize_clamps_kwork_to_2000_keeps_hello_and_price() -> None:
+    from src.analyzer.response_text import clamp_response_length
+
+    fluff = "Подробно опишу этапы, интеграции и нюансы реализации под ваше ТЗ. "
+    text = (
+        "Здравствуйте!\n\n"
+        f"{fluff * 60}\n\n"
+        "Сделаю Telegram-бота на aiogram с заявками и админ-панелью.\n\n"
+        "Стоимость 25000 ₽, срок 7 дней.\n\n"
+        "Напишите, с чего начать — зафиксируем объём и срок."
+    )
+    assert len(text) > 2000
+    clamped = clamp_response_length(text, 2000)
+    assert len(clamped) <= 2000
+    assert "Здравствуйте" in clamped
+    assert re.search(r"\d", clamped)
+
+    out = finalize_response_text(text, _project("бот"))
+    assert len(out) <= 2000
+    assert "Здравствуйте" in out
+    assert re.search(r"\d", out)

@@ -13,15 +13,35 @@ from typing import Any
 import httpx
 
 from src.adapters.kwork_pricing import budget_mismatch_issues, ensure_budget_mismatch_note
+from src.adapters.negotiable_pricing import is_negotiable_budget
+from src.analyzer.curator_profile import (
+    curator_draft_extra_payload,
+    curator_fair_dump_must_fix,
+    curator_local_issues,
+    is_curator_project,
+    stage_deliverable_issues,
+    timeline_conflict_issues,
+)
+from src.analyzer.curator_prompts import (
+    CURATOR_DRAFT_SYSTEM_PROMPT,
+    CURATOR_EXPERT_REVIEWER_PROMPT,
+    CURATOR_LOGIC_CRITIC_PROMPT,
+)
+from src.analyzer.design_mp_profile import (
+    DESIGN_DRAFT_EXTRA,
+    is_design_mp_project,
+)
 from src.analyzer.gpt_scorer import _extract_json
 from src.analyzer.openai_compat import post_chat
 from src.analyzer.project_brief import (
+    asks_for_reference_photos,
     build_project_brief,
     buyer_checklist_issues,
     checklist_rule_for_question,
     extract_buyer_checklist,
     extract_buyer_questions,
     extract_tz_facts,
+    project_has_image_attachments,
 )
 from src.analyzer.response_text import (
     buyer_first_name as _buyer_first_name,
@@ -30,12 +50,18 @@ from src.analyzer.response_text import (
     payment_mismatch_issues,
 )
 from src.analyzer.response_vertical import (
+    VERTICAL_DESIGN_MP,
     resolve_response_vertical,
     vertical_hints_for,
 )
 from src.config import Settings
 from src.evidence.discovery import reference_bot_usage_issues
-from src.evidence.usage import compact_verified_evidence, evidence_usage_issues
+from src.evidence.usage import (
+    compact_site_probe,
+    compact_verified_evidence,
+    evidence_usage_issues,
+    site_probe_disclosure_issues,
+)
 from src.models import ProjectFull
 
 logger = logging.getLogger(__name__)
@@ -44,6 +70,7 @@ NotifyFn = Callable[[str], Awaitable[None]]
 ProgressFn = Callable[[str], None]
 
 MSG_DRAFT = "✍️ [1/3] Пишу продающий отклик…"
+MSG_HUMANIZE = "✍️ Причёсываю формулировки…"
 MSG_LOGIC = "🧠 [2/3] Проверяю логику и полноту…"
 MSG_EXPERT = "🎓 [3/3] Экспертная рецензия…"
 MSG_REVISE = "🔄 Доработка после рецензии (цикл {n}/{total})…"
@@ -60,6 +87,8 @@ REVISE_SYSTEM_PROMPT = """\
 Красная строка = 4 пробела в начале абзаца. \
 Не добавляй markdown. Верни ТОЛЬКО текст отклика. \
 Если в user payload есть verified_evidence — вплети 1–2 проверенных факта/якоря в ответ; \
+если есть site_probe (probe failed) — явно скажи, что сайт не открылся / антибот и \
+динамика неизвестны, бюджет после пробы; не выдумывай «открыл»; \
 не выдумывай API; не вставляй внешние http-ссылки в текст отклика; \
 следуй инструкции фрилансера."""
 
@@ -71,10 +100,12 @@ _STEP_CALL = "call"
 _PLATFORM_POLICIES: dict[str, dict[str, Any]] = {
     "kwork": {
         "policy_id": "kwork",
+        "max_chars": 2000,
         "required_rules": [
-            "Начало строго с «Здравствуйте!»",
+            "Приветствие: если buyer_name непустой — «{Name}, здравствуйте!»; иначе «Здравствуйте!»",
             "Kwork-only: без внешних контактов/ссылок/созвонов",
             "Учитывать kwork-compliance проверки",
+            "Жёсткий лимит 2000 символов включая пробелы и переносы",
         ],
         "quality_rules": [
             "Ясно и по делу",
@@ -83,9 +114,30 @@ _PLATFORM_POLICIES: dict[str, dict[str, Any]] = {
             "Ответить на buyer_questions",
         ],
     },
+    "curator": {
+        "policy_id": "curator",
+        "max_chars": 1200,
+        "required_rules": [
+            "Приветствие: если buyer_name непустой — «{Name}, здравствуйте!»; иначе «Добрый день!»",
+            "Стек + короткое решение (2–4 предложения) + этап 1 цена/срок",
+            "Zerocoder: без ссылок, @handles, телефонов, email, файлов",
+            "Кейсы без URL — через куратора",
+            "Мягкий лимит ~1200 символов включая пробелы и переносы",
+        ],
+        "quality_rules": [
+            "Назвать заказ/title; ротировать opening (не копировать recent_openings)",
+            "Решение в 2–4 коротких предложениях словами ТЗ (architecture slots)",
+            "Этап 1 вилка/срок по price_hint/days_hint; этап 2 одной короткой фразой",
+            "1 next-step вопрос; второй только если критично; CTA не пустой",
+            "Без тройного повтора одного механизма / near-duplicate абзацев",
+            "Без Kwork-DEFAULT («демо в чате Kwork», fair-as-ask)",
+            "OpEx VPS/API — опционально одной строкой",
+        ],
+    },
     "default": {
         "policy_id": "default",
         "required_rules": [
+            "Приветствие: если buyer_name непустой — «{Name}, здравствуйте!»; иначе «Здравствуйте!»",
             "Без platform-specific обязательств Kwork",
         ],
         "quality_rules": [
@@ -354,7 +406,49 @@ def _uncovered_buyer_questions(
             missing.append(f"uncovered:{idx}")
     return missing
 
-DRAFT_SYSTEM_PROMPT = """\
+HUMAN_VOICE_DRAFT_RULES = """\
+*** ГОЛОС (АНТИ-ИИ) ***
+Пиши как живой исполнитель в чате, не как «идеально отполированный» бриф нейросети.
+Меняй длину и строй фраз: короткая → длиннее → снова коротко. Не три однотипных \
+«Сделаю… / Настрою… / Передам…» подряд. Не строй тройные параллели «A, B и C».
+ЗАПРЕЩЕНО описывать один и тот же механизм/блок трижды разными словами \
+(пример: подписки / триггер / квалификация — по сути один раз, без near-duplicate \
+абзацев). Если уже сказал «как работает X» — не пересказывай X ещё два раза.
+1–2 раза уместно «я» («я сделаю через…», «мне удобнее без плагина»), без биографии.
+Термины из ТЗ ок; узкий жаргон (идемпотентность и т.п.) - либо просторечнее, \
+либо полфразы пояснения, не штабелем «умных» слов.
+Одна живая деталь по ЭТОМУ заказу (колонка Excel / поле WP / сценарий из ТЗ) - \
+лучше общей «гладкой» пользы. Не выдумывай кейсы, метрики, «N лет», имена клиентов.
+Без антитез «не просто X, а Y» и штампованных переходов.
+ЗАПРЕЩЕНО в тексте отклика: длинное тире «—», маркеры «•»/«●». \
+Срок пиши «Срок: N дн» или «Срок N дн»; шаги - «1)» или прозой, не буллеты.
+ЗАПРЕЩЕНО-клише / ИИ-гладкость: кроме того, более того, в заключение, важно отметить, \
+позволяет обеспечить, комплексный подход, оптимально идти, задел под, критичны \
+явные ошибки, стабильный обмен данными (как пустой слоган), seamless, leverage, \
+delve, robust, cutting-edge, «я бы хотел подчеркнуть».
+"""
+
+HUMANIZE_SYSTEM_PROMPT = f"""\
+Ты правишь готовый отклик: сделай менее «нейросетевым», сохранив деловой смысл.
+
+СОХРАНИ полностью: смысл, факты, цифры цены и сроки (дни), приветствие \
+(«Здравствуйте!» / «Имя, здравствуйте!» / «Добрый день!»), слова из ТЗ, суть CTA, ответы на buyer_questions, \
+заметки budget_mismatch, handles/@ботов. Не выкидывай блоки и не меняй факты.
+
+{HUMAN_VOICE_DRAFT_RULES}
+
+На этом проходе особенно:
+- разбей ровную «гладкость»: разный ритм, одна фраза короче соседней;
+- где текст безликий («Сделаю это через…») - допусти «я…», без воды;
+- убери слоганы-пустышки и штабель терминов без пользы заказчику;
+- замени «—» на «:»/дефис; убери ведущие «•»/«●»;
+- не добавляй эмодзи, markdown-списки, URL, нарочные опечатки и разговоры про \
+детекторы ИИ.
+
+Верни ТОЛЬКО текст отклика.
+"""
+
+DRAFT_SYSTEM_PROMPT = f"""\
 Ты — DraftWriter: эксперт по продающим откликам на биржах фриланса. \
 Пишешь от имени Александра Клычникова (Python / AI / Telegram / MVP) для Kwork.
 
@@ -373,8 +467,9 @@ DRAFT_SYSTEM_PROMPT = """\
 *** АЛГОРИТМ (СТРОГО) ***
 
 0. Ценность заказчика (см. выше) → база первой фразы. \
-Обращение: ВСЕГДА начинай с «Здравствуйте!» — это первое слово отклика. \
-Без имени заказчика, без «Добрый день». Не выдумывай имена.
+Обращение: если buyer_name в payload непустой — начни с «{{buyer_name}}, здравствуйте!» \
+(имя как в payload, отчество только если есть в данных). \
+Если buyer_name пустой — «Здравствуйте!». Не выдумывай имена.
 
 1. Первое содержательное предложение после «Здравствуйте!» — докажи, что \
 прочитал ЭТОТ заказ: назови конкретную задачу/боль заказчика словами из ТЗ. \
@@ -406,29 +501,32 @@ DRAFT_SYSTEM_PROMPT = """\
 «близкий пример пришлю в чате»; «разберу похожий кейс в переписке»; \
 «короткое demo по сопоставимому кейсу — в чате».
 
-5. Срок + цена — всегда. Срок: «Срок — 5–7 дней.» (days_hint / default_days); \
-если days_hint задан — используй его (одно число или узкий диапазон ±1 день), \
-не раздувай из‑за каталога. Цена: «от … ₽» или диапазон (price_hint / бюджет). \
-ЗАПРЕЩЕНО: «по договорённости», «обсудим стоимость» без цифры. \
-Цена = price_hint в коридоре заказа (желаемый), не fair и не максимум.
+5. Срок + цена - всегда. Срок: «Срок: 5–7 дн» (days_hint / default_days); \
+если days_hint задан - используй его (одно число или узкий диапазон ±1 день), \
+не раздувай из‑за каталога. Один срок на весь MVP; два+ срока только с ярлыками \
+этапов («этап 1: N дн», «после приёмки: N дн»). Цена: «от … ₽» или диапазон \
+(price_hint / бюджет). ЗАПРЕЩЕНО: «по договорённости», «обсудим стоимость» без цифры. \
+Цена = price_hint в коридоре заказа (желаемый), не fair и не максимум. \
+Если пилот / этап 1 / MVP / «за N ₽» - явно объём или артефакт за эту сумму \
+(N контактов, отчёт, таблица, бот, экраны) и когда оценивается полный объём.
 
-6. CTA — конкретный следующий шаг (не пустое «обсудим»). ЗАПРЕЩЕНО дословно: \
+6. CTA - конкретный следующий шаг (не пустое «обсудим»). ЗАПРЕЩЕНО дословно: \
 «Предлагаю обсудить детали и приступить» (+ «…к работе»); \
 «готов обсудить»; «давайте обсудим» без конкретного действия. Варианты (ротируй):
-- «Если пришлёте текущее ТЗ/код — быстро проверю архитектуру и скажу, \
+- «Если пришлёте текущее ТЗ/код - быстро проверю архитектуру и скажу, \
 что выгоднее: доработка или с нуля.»
-- «Напишите, с чего начать — зафиксируем объём и срок.»
-- «Если подход ок — напишите, согласуем старт.»
+- «Напишите, с чего начать - зафиксируем объём и срок.»
+- «Если подход ок - напишите, согласуем старт.»
 - «Могу сначала набросать план работ под вашу базу/сценарии.»
 
-7. Если buyer_questions не пуст — ответь на КАЖДЫЙ пункт явно.
+7. Если buyer_questions не пуст - ответь на КАЖДЫЙ пункт явно.
 
-8. budget_mismatch: цена = price_hint / коридор заказа. Одной короткой фразой — \
-что входит в эту сумму (MVP / основной сценарий). Полный объём — только как \
-опциональное расширение, не как цена отклика. Ориентир расширения: max_budget \
-или мягкая дооценка рядом с бюджетом; если fair_price в разы выше коридора \
-(×5–10) — НЕ пиши эту цифру клиенту, скажи что расширение обсудим отдельно \
-после уточнения объёма. \
+8. budget_mismatch: цена = price_hint / коридор заказа. Одной короткой фразой - \
+что входит в эту сумму: конкретный объём из ТЗ если есть (N контактов / страниц), \
+иначе MVP / основной сценарий. Полный объём - только как опциональное расширение, \
+не как цена отклика. Ориентир расширения: max_budget или мягкая дооценка рядом \
+с бюджетом; если fair_price в разы выше коридора (×5–10) - НЕ пиши эту цифру \
+клиенту, скажи что расширение обсудим отдельно после уточнения объёма. \
 ЗАПРЕЩЕНО: «бюджет занижен», «обсудить сумму» как главный CTA, цена = только fair, \
 пугающие ориентиры в 5–10× от бюджета заказа.
 
@@ -437,8 +535,13 @@ DRAFT_SYSTEM_PROMPT = """\
 фичи/поведения из ТЗ и/или verified_evidence (og description). \
 ЗАПРЕЩЕНО: «похожий бот» / «аналог бота» без имени референса.
 
+10. Фото-вложения: если в ТЗ уже есть прикреплённые изображения / блок \
+«--- Вложение ---» / список IMG_* — ЗАПРЕЩЕНО просить референсы / примеры фото / \
+«пришлите N фото». Опирайся на уже приложенные фото.
+
 *** ЯЗЫК И ФОРМАТ ***
-- 5–7 предложений. Простой человеческий язык. Без воды, биографии, длинных вступлений.
+- 4–6 предложений / предпочтительно ~800–1200 знаков. Простой человеческий язык. \
+Без воды, биографии, длинных вступлений.
 - Абзацы: логические блоки (приветствие, суть, детали/этапы, CTA) разделяй \
 пустой строкой (реальный перенос \\n\\n, НЕ символы \\n в тексте). \
 Каждый абзац начинай с красной строки (4 пробела в начале). \
@@ -447,23 +550,27 @@ DRAFT_SYSTEM_PROMPT = """\
 - Используй слова заказчика из ТЗ (Telegram, WordPress, MAX, ChatGPT, amoCRM и т.д.).
 - Не придумывай технологии, которых нет в заказе.
 - Не перечисляй стек без необходимости.
-- Не задавай больше одного уточняющего вопроса.
+- Один next-step вопрос; второй только если критично.
 - Не рассказывай о себе и не перечисляй опыт списком.
 - Похожий кейс — максимум 1–2 короткие фразы; mini-proof в чате — без штампа \
 «Могу показать … demo/кейс в чате Kwork» в начале абзаца.
 
+{HUMAN_VOICE_DRAFT_RULES}
 *** ЗАПРЕЩЕНО НАВСЕГДА ***
 - ознакомился с ТЗ / изучил заказ / наткнулся / заинтересовал проект / задача понятна
 - готов выполнить / работаю более N лет / буду рад сотрудничеству / имею большой опыт
 - я занимаюсь… / я специализируюсь…
 - «Понимаю, что вам…» / любая «Понимаю, что…» после hello
-- голое «Добрый день» / «Приветствую» вместо «Здравствуйте!»
-- отклик без «Здравствуйте!» в начале
+- голое «Добрый день» / «Приветствую» вместо «Здравствуйте!» (если buyer_name пустой)
+- выдуманное имя в приветствии (только buyer_name из payload)
+- отклик без приветствия в начале
 - markdown-списки, URL / GitHub / портфолио-ссылки
+- длинное тире «—» и маркеры «•»/«●» (срок: «Срок: N дн»)
 - созвоны, мессенджеры, контакты вне Kwork
-- «если интересно — пишите» / «когда удобно созвониться?»
+- «если интересно - пишите» / «когда удобно созвониться?»
 - пустой CTA: «готов обсудить» / «давайте обсудим» без конкретного действия
 - игнор buyer_questions; цена = только fair при budget_mismatch; «бюджет занижен»
+- просить референсы/примеры фото, если в ТЗ уже есть вложения/IMG_*
 
 *** АНТИ-ШАБЛОН ***
 Смотри recent_responses / recent_openings / recent_closings. \
@@ -491,13 +598,22 @@ DRAFT_SYSTEM_PROMPT = """\
 - без внешних http(s) URL в тексте
 - если evidence/ТЗ про Telegram-референс (@bot / t.me): назови handle и фичи из \
 og/claim, не обобщай до «похожий бот»
+- для site recon/parsing с verified: коротко антибот/динамика/static HTML/JS
+
+*** SITE PROBE (если site_probe в payload) ***
+Для site recon/parsing при site_probe (failed/unverified):
+- явно скажи, что сайт пока не удалось открыть / разведка не завершена; \
+антибот и динамика ещё неизвестны
+- бюджет/оценку фиксируй как после пробы/уточнения доступности
+- никогда не пиши «я открыл/проверил» и не выдумывай успешный визит
 
 *** VERTICAL HINTS (если vertical_hints в payload) ***
 Если в payload есть vertical_hints — усили акценты этого блока в решении/якорях. \
 Не игнорируй задачу ради вертикали: ТЗ и buyer_questions важнее вертикали.
 
 *** KWORK ***
-Только чат площадки. ~700–1600 знаков ≈ 5–7 предложений. Русский. Без markdown.
+Только чат площадки. Жёсткий лимит 2000 символов; предпочитай 4–6 предложений / \
+~800–1200 знаков. Русский. Без markdown.
 
 Если в feedback / critique / expert_notes есть замечания — учти и перепиши.
 Верни ТОЛЬКО текст отклика.
@@ -507,8 +623,8 @@ LOGIC_CRITIC_PROMPT = """\
 Ты — LogicCritic: структура, стиль и полнота продающего отклика.
 
 Чеклист (fail → issues / missing):
-1) Текст начинается с «Здравствуйте!» (после отступа абзаца, если есть). \
-Fail: другое приветствие или нет «Здравствуйте!» в начале. Fail: «Имя, здравствуйте!»
+1) Текст начинается с приветствия: если buyer_name непустой — «{Name}, здравствуйте!»; \
+иначе «Здравствуйте!». Fail: другое приветствие / нет hello / выдуманное имя.
 2) Первое содержательное предложение цепляет: решение/результат/выгода/экспертная мысль; \
 НЕ парафраз ТЗ; НЕ «Понимаю, что…». \
 Fail если первый глагол «Соберу» (или снова «Соберу» при recent_openings с «Соберу»). \
@@ -521,12 +637,15 @@ Fail (первое содержательное предложение посл�
 price_hint). Fail: «по договорённости», «обсудим стоимость» без суммы
 5) CTA — конкретный следующий шаг. Fail: «Предлагаю обсудить детали и приступить» \
 (+ «к работе»); fail: CTA только «готов обсудить» / «давайте обсудим» без действия
-6) Нет клише/био/перечня опыта; нет стопки стека без нужды; ≤1 уточняющий вопрос. \
+6) Нет клише/био/перечня опыта; нет стопки стека без нужды; 1 next-step вопрос \
+(второй только если критично). \
 При заявлении опыта — желателен mini-proof («могу показать demo/кейс в чате»); \
 если опыта нет в тексте — ок без proof. Soft: style_notes, если опыт заявлен без \
 предложения показать demo/кейс в чате (не жёсткий fail)
 7) Нет нарушений Kwork (ссылки, созвоны, markdown-списки); нет внешних http(s) URL
-8) Длина ~5–7 предложений / ~700–1600 знаков, по делу
+8) Длина ≤2000 символов; предпочитай ~800–1200 / 4–6 предложений, по делу. \
+Fail при превышении platform_policy.max_chars (Kwork: 2000). \
+Fail: near_duplicate_paragraphs / тройной повтор одного механизма.
 9) buyer_questions: у каждого пункта явный ответ, иначе fail + missing
 10) budget_mismatch: цена = price_hint / коридор заказа; коротко что входит в сумму \
 (основной сценарий); полный объём только как опция без пугающих ×5–10 fair. \
@@ -540,6 +659,10 @@ Fail: «бюджет занижен»; fail: только fair как цена �
 (Реализую/Создам/Сделаю/Разработаю/Соберу, в т.ч. «Я …»); fail без ≥2 anchors \
 (или всех, если их меньше); fail при «открыл/проверил …» для status≠verified; \
 fail при внешних http(s) URL. Учитывай local_issues с префиксом evidence:
+13b) Если site_probe в payload / local_issues evidence:site_probe_*: fail без \
+явного disclosure (не открыл/таймаут/антибот неизвестен) и без caveat по \
+бюджету/оценке после пробы; при verified recon — fail без tech note \
+(антибот/динамика/HTML/JS).
 14) Если в ТЗ есть @bot / t.me бот-референс: fail без имени handle и без ≥2 \
 конкретных фич референса (из ТЗ/evidence). Fail: «похожий бот» без имени. \
 Учитывай local_issues с префиксом reference_bot:
@@ -579,6 +702,10 @@ EXPERT_REVIEWER_PROMPT = """\
 - внешний http(s) URL / GitHub-ссылка в тексте (вместо mini-proof «в чате»)
 - verified_evidence в payload, но opener Реализую/Создам/Сделаю/Разработаю/Соберу \
 (в т.ч. «Я …»); нет ≥2 anchors; осмотр источника status≠verified; внешний URL
+- site_probe / evidence:site_probe_*: нет disclosure про недоступность/антибот \
+или нет caveat по бюджету после пробы; при verified recon — нет tech note
+- attachments:asks_for_existing_refs / просьба прислать референсы при уже \
+приложенных фото/IMG_* / «--- Вложение ---»
 
 Soft (можешь указать в feedback, не обязательно must_fix): опыт заявлен, \
 но нет mini-proof «могу показать demo/кейс в чате».
@@ -599,7 +726,7 @@ score: целое 1–10.
 }
 """
 
-DEFAULT_DRAFT_SYSTEM_PROMPT = """\
+DEFAULT_DRAFT_SYSTEM_PROMPT = f"""\
 Ты — DraftWriter: эксперт по продающим откликам на биржах фриланса. \
 Пишешь от имени Александра Клычникова (Python / AI / Telegram / MVP).
 
@@ -609,8 +736,8 @@ DEFAULT_DRAFT_SYSTEM_PROMPT = """\
 
 *** АЛГОРИТМ (СТРОГО) ***
 
-1. Обращение: ВСЕГДА начинай с «Здравствуйте!» — это первое слово отклика. \
-Без имени заказчика, без «Добрый день».
+1. Обращение: если buyer_name в payload непустой — «{{buyer_name}}, здравствуйте!» \
+(отчество только если есть в данных). Если пустой — «Здравствуйте!». Не выдумывай имена.
 
 2. Первое предложение — докажи чтение заказа: задача/боль словами из ТЗ \
 (графики, QR, роли, табель — что есть). Без длинного вступления. \
@@ -625,29 +752,37 @@ DEFAULT_DRAFT_SYSTEM_PROMPT = """\
 4. Опыт (опционально) — 1–2 похожих кейса коротко. Mini-proof: «могу показать \
 demo/кейс в чате» — без http(s) URL.
 
-5. Срок — всегда цифрой (дни). Стоимость — всегда цифрой (₽).
+5. Срок - всегда цифрой (дни), формат «Срок: N дн». Один срок на весь MVP; \
+два+ срока только с ярлыками этапов. Стоимость - всегда цифрой (₽). \
+Если пилот / этап 1 / MVP / «за N ₽» - явно объём или артефакт за сумму \
+и когда оценивается полный объём.
 
-6. Если buyer_questions не пуст — ответь на КАЖДЫЙ пункт явно: \
+6. Если buyer_questions не пуст - ответь на КАЖДЫЙ пункт явно: \
 стоимость, срок, что входит в стоимость, расходы после запуска.
 
-7. Что ВХОДИТ в цену — конкретно (этап, установка/деплой, инструкция, \
-исходники, блоки ТЗ). ЗАПРЕЩЕНО откупаться «основные функции».
+7. Что ВХОДИТ в цену - конкретно (этап, объём/артефакт, установка/деплой, \
+инструкция, исходники, блоки ТЗ). ЗАПРЕЩЕНО откупаться «основные функции».
 
-8. Обязательные расходы после запуска — с цифрами (хостинг/VPS/домен, ₽/мес). \
+8. Обязательные расходы после запуска - с цифрами (хостинг/VPS/домен, ₽/мес). \
 ЗАПРЕЩЕНО: «хостинг можно обсудить» / «можно обсудить» без суммы.
 
-9. CTA — конкретный следующий шаг (напр. «Напишите, с чего начать — \
+9. CTA - конкретный следующий шаг (напр. «Напишите, с чего начать - \
 зафиксируем объём и срок.»). ЗАПРЕЩЕНО: «готов обсудить» / «давайте обсудим» \
 без действия; «Предлагаю обсудить детали и приступить».
+
+10. Фото-вложения: если в ТЗ уже есть прикреплённые изображения / блок \
+«--- Вложение ---» / список IMG_* — ЗАПРЕЩЕНО просить референсы / примеры фото / \
+«пришлите N фото». Опирайся на уже приложенные фото.
 
 *** ЯЗЫК И ФОРМАТ ***
 - 4–7 предложений. Живой деловой язык. Без воды, биографии, саморекламы.
 - Без markdown. Верни только текст отклика.
 - Не выдумывай технологии и факты вне заказа.
 - Используй слова заказчика из ТЗ.
-- Если platform_policy.max_chars задан (Яндекс Услуги = 1000) — весь текст \
-строго не длиннее этого лимита. Чеклист не режь, режь воду.
+- Если platform_policy.max_chars задан (Kwork = 2000, Яндекс Услуги = 1000) — \
+весь текст строго не длиннее этого лимита. Чеклист не режь, режь воду.
 
+{HUMAN_VOICE_DRAFT_RULES}
 *** ЗАПРЕЩЕНО ***
 - «основные функции» как единственное содержание цены
 - «можно обсудить» без цифр про хостинг/расходы после запуска
@@ -656,6 +791,8 @@ demo/кейс в чате» — без http(s) URL.
 - игнор buyer_questions
 - цена или срок без цифры
 - внешние http(s) URL в тексте
+- длинное тире «—» и маркеры «•»/«●» (пиши «Срок: N дн»)
+- просить референсы/примеры фото, если в ТЗ уже есть вложения/IMG_*
 
 *** VERIFIED EVIDENCE (если verified_evidence в payload) ***
 Если есть verified_evidence:
@@ -667,6 +804,14 @@ demo/кейс в чате» — без http(s) URL.
 - не выдумывай API endpoints вне evidence
 - CTA — из реального пробела (missing param), если виден в evidence/ТЗ
 - без внешних http(s) URL в тексте
+- для site recon/parsing с verified: коротко антибот/динамика/static HTML/JS
+
+*** SITE PROBE (если site_probe в payload) ***
+Для site recon/parsing при site_probe (failed/unverified):
+- явно скажи, что сайт пока не удалось открыть / разведка не завершена; \
+антибот и динамика ещё неизвестны
+- бюджет/оценку фиксируй как после пробы/уточнения доступности
+- никогда не пиши «я открыл/проверил» и не выдумывай успешный визит
 
 Если в feedback / critique / expert_notes есть замечания — учти и перепиши.
 Верни ТОЛЬКО текст отклика.
@@ -676,7 +821,8 @@ DEFAULT_LOGIC_CRITIC_PROMPT = """\
 Ты — LogicCritic: структура, стиль и полнота продающего отклика.
 
 Чеклист (fail → issues / missing):
-1) Текст начинается с «Здравствуйте!». Fail: другое приветствие или нет hello.
+1) Текст начинается с приветствия: если buyer_name непустой — «{Name}, здравствуйте!»; \
+иначе «Здравствуйте!». Fail: другое приветствие / нет hello / выдуманное имя.
 2) Первое содержательное предложение — результат/решение словами ТЗ; \
 НЕ парафраз «Предлагаю разработать … которая автоматизирует»; НЕ «Понимаю, что…».
 3) Решение: 2–4 якоря прозой / короткое КАК через этапы, без пересказа ТЗ.
@@ -690,7 +836,8 @@ Fail: «хостинг обсудим» без числа.
 Soft style_notes: опыт заявлен без mini-proof «в чате».
 9) Нет воды, клише и выдуманных технологий. 4–7 предложений, без markdown. \
 Нет внешних http(s) URL.
-10) Если platform_policy.max_chars задан — fail при превышении (Яндекс: 1000).
+10) Если platform_policy.max_chars задан — fail при превышении \
+(Kwork: 2000, Яндекс: 1000).
 11) Fail: отклик мог бы подойти к другому проекту (чужой домен/продукт). \
 Fail если отсутствуют ≥2 из: задача названа; конкретный способ; \
 релевантный кейс/подход; цена+срок.
@@ -698,6 +845,8 @@ Fail если отсутствуют ≥2 из: задача названа; к�
 (Реализую/Создам/Сделаю/Разработаю/Соберу, в т.ч. «Я …»); fail без ≥2 anchors \
 (или всех, если их меньше); fail при осмотре источника status≠verified; \
 fail при внешних http(s) URL. Учитывай local_issues с префиксом evidence:
+12b) site_probe / evidence:site_probe_*: fail без disclosure про доступ/антибот \
+и без caveat по бюджету после пробы; при verified recon — без tech note.
 
 Верни СТРОГО JSON:
 {
@@ -717,7 +866,7 @@ DEFAULT_EXPERT_REVIEWER_PROMPT = """\
 
 Авто-revise_draft (must_fix):
 - «Предлагаю разработать … которая автоматизирует» / парафраз ТЗ вместо результата
-- нет «Здравствуйте!» в начале
+- нет приветствия в начале (buyer_name → «Имя, здравствуйте!»; иначе «Здравствуйте!»)
 - task_mismatch / generic opener без предметной задачи ТЗ; Dynamics AX name-drop
 - нет срока или цены цифрами
 - buyer_questions не закрыты по пунктам (стоимость / срок / что входит / расходы)
@@ -725,11 +874,15 @@ DEFAULT_EXPERT_REVIEWER_PROMPT = """\
 - «можно обсудить» про хостинг/расходы без цифры
 - пустой CTA «готов обсудить» / «давайте обсудим» без конкретного действия
 - выдуманные технологии не из заказа
-- длина > platform_policy.max_chars (Яндекс Услуги: 1000)
+- длина > platform_policy.max_chars (Kwork: 2000, Яндекс Услуги: 1000)
 - вода и шаблонность
 - внешний http(s) URL вместо mini-proof в чате
 - verified_evidence в payload, но opener Реализую/Создам/Сделаю/Разработаю/Соберу \
 (в т.ч. «Я …»); нет ≥2 anchors; осмотр источника status≠verified; внешний URL
+- site_probe / evidence:site_probe_*: нет disclosure про недоступность/антибот \
+или нет caveat по бюджету после пробы; при verified recon — нет tech note
+- attachments:asks_for_existing_refs / просьба прислать референсы при уже \
+приложенных фото/IMG_* / «--- Вложение ---»
 
 Soft (в feedback ок): опыт заявлен без «могу показать demo/кейс в чате».
 
@@ -758,11 +911,35 @@ def _prompts_for_platform(platform: str | None) -> dict[str, str]:
             "logic": LOGIC_CRITIC_PROMPT,
             "expert": EXPERT_REVIEWER_PROMPT,
         }
+    if normalized == "curator":
+        return {
+            "draft": CURATOR_DRAFT_SYSTEM_PROMPT,
+            "logic": CURATOR_LOGIC_CRITIC_PROMPT,
+            "expert": CURATOR_EXPERT_REVIEWER_PROMPT,
+        }
     return {
         "draft": DEFAULT_DRAFT_SYSTEM_PROMPT,
         "logic": DEFAULT_LOGIC_CRITIC_PROMPT,
         "expert": DEFAULT_EXPERT_REVIEWER_PROMPT,
     }
+
+
+def _prompts_for_project(
+    project: ProjectFull,
+    settings: object | None = None,
+) -> dict[str, str]:
+    if is_curator_project(project, settings):
+        return _prompts_for_platform("curator")
+    return _prompts_for_platform(project.platform)
+
+
+def _policy_for_project(
+    project: ProjectFull,
+    settings: object | None = None,
+) -> dict[str, Any]:
+    if is_curator_project(project, settings):
+        return _PLATFORM_POLICIES["curator"]
+    return _platform_policy(project.platform)
 
 
 def _response_opener(text: str) -> str:
@@ -772,8 +949,8 @@ def _response_opener(text: str) -> str:
     return raw.split("\n", 1)[0].strip()
 
 
-def _content_after_greeting(text: str) -> str:
-    """Strip «Здравствуйте!» / «Имя, здравствуйте!» so opener checks see content verb."""
+def _content_after_greeting(text: str, *, curator: bool = False) -> str:
+    """Strip greeting so opener checks see content verb."""
     raw = (text or "").strip()
     if not raw:
         return ""
@@ -784,6 +961,8 @@ def _content_after_greeting(text: str) -> str:
         after = stripped[match.end() :].lstrip()
     elif re.match(r"^здравствуйте", stripped, re.I):
         after = re.sub(r"^здравствуйте\s*[!.,]?\s*", "", stripped, count=1, flags=re.I)
+    elif curator and re.match(r"^добрый день", stripped, re.I):
+        after = re.sub(r"^добрый день\s*[!.,]?\s*", "", stripped, count=1, flags=re.I)
     else:
         after = stripped
     if after and rest:
@@ -793,27 +972,47 @@ def _content_after_greeting(text: str) -> str:
     return rest.strip()
 
 
-def _missing_hello_issue(text: str) -> str | None:
+def _missing_hello_issue(
+    text: str,
+    *,
+    curator: bool = False,
+    buyer_name: str | None = None,
+) -> str | None:
     body = _response_opener(text)
     if re.match(r"^здравствуйте", body, re.I):
         return None
-    if _NAMED_HELLO_RE.match(body):
+    if curator and re.match(r"^добрый день", body, re.I):
+        return None
+    named = _NAMED_HELLO_RE.match(body)
+    if named:
+        # Payload name known → named hello is desired; without it → hallucination.
+        if buyer_name and str(buyer_name).strip():
+            return None
         return "opener:named_hello_instead_of_bare"
     return "opener:missing_hello"
 
 
-def soft_banned_issues(text: str) -> list[str]:
-    """«Здравствуйте!» required at start; clichés banned."""
+def soft_banned_issues(
+    text: str,
+    *,
+    curator: bool = False,
+    buyer_name: str | None = None,
+) -> list[str]:
+    """Greeting + cliché bans. Named hello ok when buyer_name from payload."""
     issues: list[str] = []
     opener = _response_opener(text)
-    hello_issue = _missing_hello_issue(text)
+    hello_issue = _missing_hello_issue(
+        text, curator=curator, buyer_name=buyer_name
+    )
     if hello_issue:
         issues.append(hello_issue)
     if not _NAMED_HELLO_RE.match(opener):
         for pattern in _BANNED_OPENERS:
+            if curator and pattern == r"^добрый день":
+                continue
             if re.search(pattern, opener.lower()):
                 issues.append(f"opener:{pattern}")
-    body = _content_after_greeting(text)
+    body = _content_after_greeting(text, curator=curator)
     body_lower = body.lower()
     if body_lower.startswith("соберу"):
         issues.append("opener:^соберу")
@@ -831,6 +1030,164 @@ def soft_banned_issues(text: str) -> list[str]:
         if phrase in lower_full:
             issues.append(f"phrase:{phrase}")
     return issues
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
+_NEAR_DUP_STOPWORDS = frozenset(
+    {
+        "и",
+        "в",
+        "во",
+        "на",
+        "по",
+        "с",
+        "со",
+        "к",
+        "ко",
+        "о",
+        "об",
+        "от",
+        "до",
+        "из",
+        "за",
+        "для",
+        "не",
+        "но",
+        "а",
+        "или",
+        "что",
+        "как",
+        "это",
+        "так",
+        "же",
+        "уже",
+        "ещё",
+        "еще",
+        "будет",
+        "можно",
+        "нужно",
+        "через",
+        "после",
+        "этап",
+        "срок",
+        "стоимость",
+        "добрый",
+        "день",
+        "здравствуйте",
+    }
+)
+# Common verbs/platform words — ok to repeat; mechanism nouns are not.
+# Stems are truncated to 5 chars in near_duplicate_issues.
+_NEAR_DUP_IGNORE_STEMS = frozenset(
+    {
+        "сдела",
+        "настр",
+        "подкл",
+        "реали",
+        "разра",
+        "добав",
+        "перед",
+        "напиш",
+        "созда",
+        "запущ",
+        "прове",
+        "проек",
+        "заказ",
+        "стоим",
+        "курат",
+        "кейсы",
+        "кейс",
+        "портф",
+        "pytho",
+        "aiogr",
+        "fasta",
+        "teleg",
+        "телег",
+        "postg",
+        "opena",
+    }
+)
+
+
+def _normalize_dup_text(value: str) -> str:
+    low = (value or "").lower().replace("ё", "е")
+    low = re.sub(r"[^\w\s]", " ", low, flags=re.U)
+    return re.sub(r"\s+", " ", low, flags=re.U).strip()
+
+
+def _token_set(text: str) -> set[str]:
+    return {
+        tok
+        for tok in _normalize_dup_text(text).split()
+        if len(tok) >= 4 and tok not in _NEAR_DUP_STOPWORDS
+    }
+
+
+def _chunks_near_duplicate(chunks: list[str], *, min_tokens: int = 4) -> bool:
+    for idx, left in enumerate(chunks):
+        left_norm = _normalize_dup_text(left)
+        left_toks = _token_set(left)
+        if len(left_toks) < min_tokens:
+            continue
+        for right in chunks[idx + 1 :]:
+            right_norm = _normalize_dup_text(right)
+            right_toks = _token_set(right)
+            if len(right_toks) < min_tokens:
+                continue
+            overlap = len(left_toks & right_toks) / max(
+                1, min(len(left_toks), len(right_toks))
+            )
+            if left_norm == right_norm or overlap >= 0.72:
+                return True
+    return False
+
+
+_EXPLANATORY_SENTENCE_RE = re.compile(
+    r"провер|настро|добавл|подключ|контрол|модул|отправ|реализ|сделаю|"
+    r"будет|фильтр|счита|хран|повторн|отдельн",
+    re.I,
+)
+
+
+def near_duplicate_issues(text: str) -> list[str]:
+    """Fail near-duplicate paragraphs/sentences or the same mechanism mentioned 3×."""
+    body = (text or "").strip()
+    if not body:
+        return []
+    paragraphs = [
+        c.strip()
+        for c in re.split(r"\n\s*\n+", body)
+        if len(_normalize_dup_text(c)) >= 40
+    ]
+    if _chunks_near_duplicate(paragraphs, min_tokens=4):
+        return ["near_duplicate_paragraphs"]
+
+    sentences = [
+        s.strip()
+        for s in _SENTENCE_SPLIT_RE.split(body)
+        if len(_normalize_dup_text(s)) >= 25
+    ]
+    if _chunks_near_duplicate(sentences, min_tokens=4):
+        return ["near_duplicate_paragraphs"]
+
+    # Triple mechanism: same content stem in ≥3 explanatory sentences only
+    # (avoids flagging domain word reused in stack/price/cases).
+    stem_hits: dict[str, int] = {}
+    for sentence in sentences:
+        if not _EXPLANATORY_SENTENCE_RE.search(sentence):
+            continue
+        seen_in_sentence: set[str] = set()
+        for tok in _token_set(sentence):
+            stem = tok[:5] if len(tok) >= 5 else tok
+            if len(stem) < 5 or stem in _NEAR_DUP_IGNORE_STEMS:
+                continue
+            if stem in seen_in_sentence:
+                continue
+            seen_in_sentence.add(stem)
+            stem_hits[stem] = stem_hits.get(stem, 0) + 1
+    if any(count >= 3 for count in stem_hits.values()):
+        return ["near_duplicate_paragraphs"]
+    return []
 
 
 def _domain_markers_in(text: str) -> list[str]:
@@ -1111,11 +1468,16 @@ class ResponsePipeline:
     ) -> dict[str, Any]:
         buyer_name = _buyer_first_name(project.buyer)
         budget_digits = _price_from_project(project)
-        platform = _normalize_platform(project.platform)
-        policy = _platform_policy(platform)
+        curator = is_curator_project(project, self.settings)
+        platform = "curator" if curator else _normalize_platform(project.platform)
+        policy = _policy_for_project(project, self.settings)
         vertical = resolve_response_vertical(project, project_type)
         payload: dict[str, Any] = {
-            "task": "Напиши продающий отклик по алгоритму DraftWriter.",
+            "task": (
+                "Напиши отклик куратору Zerocoder по алгоритму DraftWriter."
+                if curator
+                else "Напиши продающий отклик по алгоритму DraftWriter."
+            ),
             "platform": platform,
             "platform_policy": policy,
             "project": project.model_dump(mode="json"),
@@ -1135,12 +1497,44 @@ class ResponsePipeline:
             "vertical": vertical,
             "vertical_hints": vertical_hints_for(vertical),
         }
+        if vertical == VERTICAL_DESIGN_MP or is_design_mp_project(project):
+            payload["design_draft_extra"] = DESIGN_DRAFT_EXTRA
+            hints = str(payload.get("vertical_hints") or "")
+            if DESIGN_DRAFT_EXTRA not in hints:
+                payload["vertical_hints"] = (
+                    f"{hints}\n{DESIGN_DRAFT_EXTRA}".strip() if hints else DESIGN_DRAFT_EXTRA
+                )
+        if curator:
+            payload.update(curator_draft_extra_payload(project))
+            recent = payload.get("recent_responses")
+            if isinstance(recent, dict):
+                payload["recent_openings"] = list(recent.get("recent_openings") or [])
+            else:
+                payload["recent_openings"] = []
+            # Keep stage-1 MVP ask; do not push Kwork budget-mismatch framing.
+            if budget_mismatch and is_negotiable_budget(project):
+                budget_mismatch = None
         if budget_mismatch:
             payload["budget_mismatch"] = budget_mismatch
-        verified = compact_verified_evidence(self._last_evidence)
+        self._attach_evidence_payload(payload, self._last_evidence)
+        return payload
+
+    @staticmethod
+    def _attach_evidence_payload(
+        payload: dict[str, Any],
+        evidence: Any,
+    ) -> None:
+        verified = compact_verified_evidence(evidence)
         if verified is not None:
             payload["verified_evidence"] = verified
-        return payload
+            return
+        probe = compact_site_probe(evidence)
+        if probe is not None:
+            payload["site_probe"] = probe
+
+    @staticmethod
+    def _project_text(project: ProjectFull) -> str:
+        return f"{project.title or ''}\n{project.full_description or ''}"
 
     def _local_issues(
         self,
@@ -1149,17 +1543,57 @@ class ResponsePipeline:
         budget_mismatch: dict[str, Any] | None = None,
     ) -> list[str]:
         """Deterministic issues of a draft — single source for draft/critique/cycle."""
+        curator = is_curator_project(project, self.settings)
         platform = _normalize_platform(project.platform)
         issues: list[str] = []
+        project_text = self._project_text(project)
+        if curator:
+            issues += [
+                i
+                for i in curator_local_issues(project, draft)
+                if not i.startswith("curator:soft_")
+            ]
+            max_chars = _policy_for_project(project, self.settings).get("max_chars")
+            if isinstance(max_chars, int) and len((draft or "").strip()) > max_chars:
+                issues.append("too_long")
+            issues += soft_banned_issues(
+                draft,
+                curator=True,
+                buyer_name=_buyer_first_name(project.buyer),
+            )
+            issues += near_duplicate_issues(draft)
+            issues += list(task_match_issues(project, draft))
+            issues += evidence_usage_issues(draft, self._last_evidence)
+            issues += site_probe_disclosure_issues(
+                draft, project_text, self._last_evidence
+            )
+            if project_has_image_attachments(project) and asks_for_reference_photos(
+                draft
+            ):
+                issues.append("attachments:asks_for_existing_refs")
+            return issues
+        max_chars = _platform_policy(project.platform).get("max_chars")
+        if isinstance(max_chars, int) and len((draft or "").strip()) > max_chars:
+            issues.append("too_long")
         if platform == "kwork":
-            issues += soft_banned_issues(draft)
+            issues += soft_banned_issues(
+                draft, buyer_name=_buyer_first_name(project.buyer)
+            )
             issues += [f"kwork:{v}" for v in kwork_compliance_issues(draft)]
+        issues += near_duplicate_issues(draft)
         issues += list(task_match_issues(project, draft))
         issues += list(buyer_checklist_issues(project, draft))
         issues += list(payment_mismatch_issues(project, draft))
         issues += budget_mismatch_issues(draft, budget_mismatch)
+        issues += stage_deliverable_issues(draft)
+        issues += timeline_conflict_issues(draft)
         issues += evidence_usage_issues(draft, self._last_evidence)
+        issues += site_probe_disclosure_issues(
+            draft, project_text, self._last_evidence
+        )
         issues += reference_bot_usage_issues(project, draft)
+        if project_has_image_attachments(project) and asks_for_reference_photos(draft):
+            issues.append("attachments:asks_for_existing_refs")
         return issues
 
     def _repair_local_issues(
@@ -1169,22 +1603,63 @@ class ResponsePipeline:
         budget_mismatch: dict[str, Any] | None = None,
     ) -> tuple[str, list[str]]:
         """Fix mechanically repairable issues before spending a revision cycle."""
+        curator = is_curator_project(project, self.settings)
         issues = self._local_issues(draft, project, budget_mismatch)
-        if "budget_mismatch:no_scope_note" not in issues:
+        text = draft
+        if not curator and "budget_mismatch:no_scope_note" in issues:
+            text = ensure_budget_mismatch_note(
+                draft,
+                budget_mismatch,
+                seed=str(project.project_id or ""),
+                tz_text=f"{project.title or ''}\n{project.full_description or ''}",
+            )
+            logger.info(
+                "response_pipeline deterministic_repair project_id=%s applied=budget_scope_note",
+                project.project_id,
+            )
+        # Finalize (incl. max_chars clamp) after humanize growth; keep form-safe text.
+        # too_long stays in pre-clamp issues so Logic can still force a revise cycle.
+        repaired = finalize_response_text(text, project)
+        if repaired == draft and "budget_mismatch:no_scope_note" not in issues:
             return draft, issues
-        repaired = finalize_response_text(
-            ensure_budget_mismatch_note(
-                draft, budget_mismatch, seed=str(project.project_id or "")
-            ),
-            project,
-        )
-        if repaired == draft:
-            return draft, issues
+        post = self._local_issues(repaired, project, budget_mismatch)
+        if "too_long" in issues and "too_long" not in post:
+            post = ["too_long", *post]
+        return repaired, post
+
+    def _humanize(
+        self,
+        text: str,
+        project: ProjectFull,
+        *,
+        model: str | None = None,
+    ) -> str:
+        raw = (text or "").strip()
+        if len(raw) < 40:
+            return text
+        model = model or self.settings.model_for("draft")
         logger.info(
-            "response_pipeline deterministic_repair project_id=%s applied=budget_scope_note",
+            "response_pipeline humanize project_id=%s model=%s",
             project.project_id,
+            model,
         )
-        return repaired, self._local_issues(repaired, project, budget_mismatch)
+        rewritten = self._openai_text(
+            system=HUMANIZE_SYSTEM_PROMPT,
+            user={
+                "draft": text,
+                "title": project.title,
+                "instruction": (
+                    "Перепиши отклик живее, сохрани факты/цену/срок/структуру."
+                ),
+            },
+            project_id=project.project_id,
+            temperature=0.45,
+            model=model,
+        )
+        rewritten = (rewritten or "").strip()
+        if not rewritten or len(rewritten) < 0.5 * len(raw):
+            return text
+        return rewritten
 
     def _draft(
         self,
@@ -1200,8 +1675,11 @@ class ResponsePipeline:
         project_type: Any = None,
         model: str | None = None,
     ) -> str:
-        platform = _normalize_platform(project.platform)
-        prompts = _prompts_for_platform(platform)
+        curator = is_curator_project(project, self.settings)
+        prompts = _prompts_for_project(project, self.settings)
+        effective_mismatch = budget_mismatch
+        if curator and budget_mismatch and is_negotiable_budget(project):
+            effective_mismatch = None
         payload = self._build_draft_payload(
             project,
             lightrag_context,
@@ -1210,14 +1688,15 @@ class ResponsePipeline:
             price_hint=price_hint,
             days_hint=days_hint,
             feedback=feedback,
-            budget_mismatch=budget_mismatch,
+            budget_mismatch=effective_mismatch,
             project_type=project_type,
         )
         model = model or self.settings.model_for("draft")
         logger.info(
-            "response_pipeline draft project_id=%s model=%s",
+            "response_pipeline draft project_id=%s model=%s curator=%s",
             project.project_id,
             model,
+            curator,
         )
         text = self._openai_text(
             system=prompts["draft"],
@@ -1227,7 +1706,7 @@ class ResponsePipeline:
             model=model,
         )
         text = finalize_response_text(text, project)
-        local = self._local_issues(text, project, budget_mismatch)
+        local = self._local_issues(text, project, effective_mismatch)
         evidence_issues = [i for i in local if i.startswith("evidence:")]
         ref_bot_issues = [i for i in local if i.startswith("reference_bot:")]
         banned = [
@@ -1245,13 +1724,26 @@ class ResponsePipeline:
                 ref_bot_issues,
             )
             retry = dict(payload)
-            note = (
-                "Перепиши: убери клише. Начни с «Здравствуйте!». "
-                "Не открывай с «Соберу». "
-                "Не заканчивай «Предлагаю обсудить детали и приступить.» "
-                "Без URL/созвонов."
-            )
-            if budget_mismatch:
+            if curator:
+                note = (
+                    "Перепиши отклик куратору короче: стек + решение в 2–4 "
+                    "предложениях по ТЗ (закрой architecture_slots_required без "
+                    "тройного повтора одного механизма), этап 1 цена/срок по "
+                    "price_hint/days_hint, этап 2 одной фразой, 1 next-step вопрос, "
+                    "кейсы без URL через куратора. Ротируй opening vs recent_openings. "
+                    "Длина ≤1200. Если buyer_name непустой — «{Name}, здравствуйте!»; "
+                    "иначе «Добрый день!». "
+                    "Без http(s), @handles, файлов, «демо в чате Kwork»."
+                )
+            else:
+                note = (
+                    "Перепиши: убери клише. Если buyer_name непустой — "
+                    "начни с «{Name}, здравствуйте!»; иначе «Здравствуйте!». "
+                    "Не открывай с «Соберу». "
+                    "Не заканчивай «Предлагаю обсудить детали и приступить.» "
+                    "Без URL/созвонов."
+                )
+            if effective_mismatch:
                 note += (
                     " При budget_mismatch: цена = price_hint / бюджет заказа; "
                     "одной фразой что входит в сумму (основной сценарий). "
@@ -1259,7 +1751,17 @@ class ResponsePipeline:
                     "(лучше max_budget / обсудим расширение отдельно). "
                     "Не пиши «бюджет занижен» и не ставь рыночную цену как единственную."
                 )
-            if evidence_issues:
+            site_probe_issues = [
+                i for i in evidence_issues if i.startswith("evidence:site_probe")
+            ]
+            other_evidence = [i for i in evidence_issues if i not in site_probe_issues]
+            if site_probe_issues:
+                note += (
+                    " Site recon/parsing: явно напиши, что сайт пока не открылся / "
+                    "антибот и динамика ещё неизвестны; бюджет/оценку — после пробы; "
+                    "не выдумывай «открыл/проверил»."
+                )
+            if other_evidence:
                 note += (
                     " Есть verified_evidence: первое содержательное предложение — "
                     "наблюдение/отличие по фактам этого заказа (не Реализую/Создам/"
@@ -1307,12 +1809,16 @@ class ResponsePipeline:
         days_hint: int | None = None,
     ) -> dict[str, Any]:
         buyer_questions = extract_buyer_questions(project)
-        platform = _normalize_platform(project.platform)
-        prompts = _prompts_for_platform(platform)
-        local_issues = self._local_issues(draft, project, budget_mismatch)
+        curator = is_curator_project(project, self.settings)
+        platform = "curator" if curator else _normalize_platform(project.platform)
+        prompts = _prompts_for_project(project, self.settings)
+        effective_mismatch = budget_mismatch
+        if curator and budget_mismatch and is_negotiable_budget(project):
+            effective_mismatch = None
+        local_issues = self._local_issues(draft, project, effective_mismatch)
         payload: dict[str, Any] = {
             "platform": platform,
-            "platform_policy": _platform_policy(platform),
+            "platform_policy": _policy_for_project(project, self.settings),
             "project_brief": build_project_brief(project),
             "buyer_name": _buyer_first_name(project.buyer),
             "buyer_questions": buyer_questions,
@@ -1324,16 +1830,22 @@ class ResponsePipeline:
             "response_text": draft,
             "local_issues": local_issues,
         }
-        if budget_mismatch:
-            payload["budget_mismatch"] = budget_mismatch
-        verified = compact_verified_evidence(self._last_evidence)
-        if verified is not None:
-            payload["verified_evidence"] = verified
+        if curator:
+            payload.update(curator_draft_extra_payload(project))
+            recent = payload.get("recent_responses")
+            if isinstance(recent, dict):
+                payload["recent_openings"] = list(recent.get("recent_openings") or [])
+            else:
+                payload["recent_openings"] = []
+        if effective_mismatch:
+            payload["budget_mismatch"] = effective_mismatch
+        self._attach_evidence_payload(payload, self._last_evidence)
         model = self.settings.model_for("logic")
         logger.info(
-            "response_pipeline logic project_id=%s model=%s",
+            "response_pipeline logic project_id=%s model=%s curator=%s",
             project.project_id,
             model,
+            curator,
         )
         data = self._openai_json(
             system=prompts["logic"],
@@ -1354,20 +1866,23 @@ class ResponsePipeline:
         if payload["local_issues"] and result["verdict"] == "pass":
             result["verdict"] = "fail"
             result["issues"] = list(result["issues"]) + list(payload["local_issues"])
-        forced = force_logic_fail_for_questions(
-            draft,
-            project,
-            verdict=str(result["verdict"]),
-            missing=list(result["missing"]),
-        )
-        if forced:
-            result["verdict"] = "fail"
-            result["missing"] = list(result["missing"]) + [
-                m for m in forced if m not in result["missing"]
-            ]
-            result["issues"] = list(result["issues"]) + [
-                f"buyer_q:{m}" for m in forced if f"buyer_q:{m}" not in result["issues"]
-            ]
+        if not curator:
+            forced = force_logic_fail_for_questions(
+                draft,
+                project,
+                verdict=str(result["verdict"]),
+                missing=list(result["missing"]),
+            )
+            if forced:
+                result["verdict"] = "fail"
+                result["missing"] = list(result["missing"]) + [
+                    m for m in forced if m not in result["missing"]
+                ]
+                result["issues"] = list(result["issues"]) + [
+                    f"buyer_q:{m}"
+                    for m in forced
+                    if f"buyer_q:{m}" not in result["issues"]
+                ]
         return result
 
     def _expert_review(
@@ -1378,12 +1893,17 @@ class ResponsePipeline:
         *,
         budget_mismatch: dict[str, Any] | None = None,
         recent_responses: Any = None,
+        price_hint: int | str | None = None,
     ) -> dict[str, Any]:
-        platform = _normalize_platform(project.platform)
-        prompts = _prompts_for_platform(platform)
+        curator = is_curator_project(project, self.settings)
+        platform = "curator" if curator else _normalize_platform(project.platform)
+        prompts = _prompts_for_project(project, self.settings)
+        effective_mismatch = budget_mismatch
+        if curator and budget_mismatch and is_negotiable_budget(project):
+            effective_mismatch = None
         payload: dict[str, Any] = {
             "platform": platform,
-            "platform_policy": _platform_policy(platform),
+            "platform_policy": _policy_for_project(project, self.settings),
             "project_brief": build_project_brief(project),
             "buyer_name": _buyer_first_name(project.buyer),
             "tz_facts": extract_tz_facts(project),
@@ -1393,17 +1913,24 @@ class ResponsePipeline:
             else {"count": 0},
             "response_text": draft,
             "critique": critique,
+            "price_hint": price_hint,
         }
-        if budget_mismatch:
-            payload["budget_mismatch"] = budget_mismatch
-        verified = compact_verified_evidence(self._last_evidence)
-        if verified is not None:
-            payload["verified_evidence"] = verified
+        if curator:
+            payload.update(curator_draft_extra_payload(project))
+            recent = payload.get("recent_responses")
+            if isinstance(recent, dict):
+                payload["recent_openings"] = list(recent.get("recent_openings") or [])
+            else:
+                payload["recent_openings"] = []
+        if effective_mismatch:
+            payload["budget_mismatch"] = effective_mismatch
+        self._attach_evidence_payload(payload, self._last_evidence)
         model = self.settings.model_for("expert")
         logger.info(
-            "response_pipeline expert project_id=%s model=%s",
+            "response_pipeline expert project_id=%s model=%s curator=%s",
             project.project_id,
             model,
+            curator,
         )
         data = self._openai_json(
             system=prompts["expert"],
@@ -1414,10 +1941,17 @@ class ResponsePipeline:
         verdict = str(data.get("verdict") or "revise_draft").lower().strip()
         if verdict not in {"pass", "revise_draft", "revise_logic"}:
             verdict = "revise_draft"
-        mismatch = budget_mismatch_issues(draft, budget_mismatch)
+        mismatch = (
+            []
+            if curator and is_negotiable_budget(project)
+            else budget_mismatch_issues(draft, effective_mismatch)
+        )
         if mismatch and verdict == "pass":
             verdict = "revise_draft"
         evidence_issues = evidence_usage_issues(draft, self._last_evidence)
+        evidence_issues += site_probe_disclosure_issues(
+            draft, self._project_text(project), self._last_evidence
+        )
         if evidence_issues and verdict == "pass":
             verdict = "revise_draft"
         try:
@@ -1430,6 +1964,27 @@ class ResponsePipeline:
             must_fix = list(must_fix) + mismatch
         if evidence_issues:
             must_fix = list(must_fix) + evidence_issues
+        if curator:
+            fair_fix = curator_fair_dump_must_fix(
+                project,
+                draft,
+                price_hint=price_hint,
+                negotiable=is_negotiable_budget(project),
+            )
+            if fair_fix:
+                must_fix = list(must_fix) + fair_fix
+                if verdict == "pass":
+                    verdict = "revise_draft"
+            # Prefer revise when architecture slots still missing (generic paraphrase).
+            arch_miss = [
+                i
+                for i in curator_local_issues(project, draft)
+                if i.startswith("curator:arch_slot:")
+            ]
+            if arch_miss:
+                must_fix = list(must_fix) + arch_miss
+                if verdict == "pass":
+                    verdict = "revise_draft"
         return {
             "verdict": verdict,
             "score": score,
@@ -1453,9 +2008,7 @@ class ResponsePipeline:
             "title": project.title,
             "tz_snippet": (project.full_description or "")[:800],
         }
-        verified = compact_verified_evidence(evidence)
-        if verified is not None:
-            user["verified_evidence"] = verified
+        self._attach_evidence_payload(user, evidence)
         return self._openai_text(
             system=REVISE_SYSTEM_PROMPT,
             user=user,
@@ -1549,23 +2102,28 @@ class ResponsePipeline:
         project_type: Any = None,
     ) -> Generator[tuple[str, Any], Any, str]:
         """Single revision loop; drivers execute the yielded notify/call steps."""
+        curator = is_curator_project(project, self.settings)
+        effective_mismatch = budget_mismatch
+        if curator and budget_mismatch and is_negotiable_budget(project):
+            effective_mismatch = None
         draft_kwargs: dict[str, Any] = {
             "examples": examples,
             "recent_responses": recent_responses,
             "price_hint": price_hint,
             "days_hint": days_hint,
-            "budget_mismatch": budget_mismatch,
+            "budget_mismatch": effective_mismatch,
             "project_type": project_type,
         }
         logic_kwargs: dict[str, Any] = {
-            "budget_mismatch": budget_mismatch,
+            "budget_mismatch": effective_mismatch,
             "recent_responses": recent_responses,
             "price_hint": price_hint,
             "days_hint": days_hint,
         }
         expert_kwargs: dict[str, Any] = {
-            "budget_mismatch": budget_mismatch,
+            "budget_mismatch": effective_mismatch,
             "recent_responses": recent_responses,
+            "price_hint": price_hint,
         }
         max_cycles = max(
             1, int(getattr(self.settings, "response_max_cycles", MAX_REVISION_CYCLES))
@@ -1580,6 +2138,11 @@ class ResponsePipeline:
         draft = yield (
             _STEP_CALL,
             (self._draft, (project, lightrag_context), draft_kwargs),
+        )
+        yield (_STEP_NOTIFY, MSG_HUMANIZE)
+        draft = yield (
+            _STEP_CALL,
+            (self._humanize, (draft, project), {}),
         )
         draft, local = self._repair_local_issues(draft, project, budget_mismatch)
         candidates: list[dict[str, Any]] = [
@@ -1673,6 +2236,11 @@ class ResponsePipeline:
                     (project, lightrag_context),
                     {**draft_kwargs, "feedback": feedback, "model": model},
                 ),
+            )
+            yield (_STEP_NOTIFY, MSG_HUMANIZE)
+            revised = yield (
+                _STEP_CALL,
+                (self._humanize, (revised, project), {}),
             )
             revised, local = self._repair_local_issues(
                 revised, project, budget_mismatch

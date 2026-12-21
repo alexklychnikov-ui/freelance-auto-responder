@@ -19,6 +19,7 @@ from aiogram.types import CallbackQuery
 from src.adapters.kwork_pricing import (
     align_response_commercials,
     budget_gap,
+    customer_expansion_hint_rub,
     ensure_budget_mismatch_note,
     format_rub_amount,
     parse_budget_ceiling_rub,
@@ -26,6 +27,11 @@ from src.adapters.kwork_pricing import (
     prefer_response_price_when_no_budget,
     price_exceeds_budget_ceiling,
     project_has_listed_budget,
+)
+from src.adapters.negotiable_pricing import (
+    is_negotiable_budget,
+    mvp_days_hint,
+    negotiable_params_from_settings,
 )
 from src.adapters.offer_scope import (
     catalog_item_count_from_evidence,
@@ -44,12 +50,16 @@ from src.adapters.kwork_auth import (
     KworkAuthError,
     KworkCredentials,
     ensure_logged_in,
-    is_logged_in,
 )
 from src.adapters.flru import FlruAdapter, FlruAuthError, FlruProjectClosed
 from src.adapters.flru_urls import flru_project_url, extract_flru_project_id
 from src.adapters.yandex_urls import yandex_order_url
 from src.adapters.yandex_uslugi import YandexAuthError, YandexUslugiAdapter
+from src.analyzer.curator_profile import is_curator_project
+from src.analyzer.design_mp_profile import (
+    is_design_mp_content,
+    is_design_mp_project,
+)
 from src.analyzer.examples_loader import load_response_examples
 from src.analyzer.gpt_offer_estimator import GptOfferEstimator
 from src.analyzer.gpt_response_generator import GptResponseGenerator
@@ -80,7 +90,7 @@ from src.evidence.collector import EvidenceService, project_content_hash
 from src.evidence.discovery import candidates_from_urls, extract_url_candidates
 from src.evidence.models import EvidenceBundle, EvidenceFact, EvidenceInsight, EvidenceSource
 from src.evidence.summary import evidence_summary_html
-from src.evidence.usage import evidence_usage_issues
+from src.evidence.usage import evidence_usage_issues, site_probe_disclosure_issues
 from src.models import PendingOffer, ProjectFull, ProjectPreview
 from src.responses.prepared_store import PreparedResponse, PreparedResponseStore
 from src.adapters.tg_user_watch import TgUserAuthError
@@ -172,6 +182,14 @@ def _manual_outcome_tg_text(
             f"⏭ {platform_label} <code>{pid}</code>: стек не подходит "
             f"(для обхода фильтра — /force).{tail}"
         )
+    if outcome == "design_source_skip":
+        return (
+            f"⏭ {platform_label} <code>{pid}</code>: похоже на дизайн "
+            f"(авто-скан IT не скорит — маршрут <code>kwork_design_mp</code>).\n"
+            f"Если это дизайн: жди карточку из design_mp или откликнись на сайте.\n"
+            f"Если НЕ дизайн / хочешь обычный score + кнопки: "
+            f"/force {pid}{tail}"
+        )
     if outcome == "budget_reject":
         return f"⏭ {platform_label} <code>{pid}</code>: бюджет выше потолка.{tail}"
     if outcome == "timeout":
@@ -252,6 +270,7 @@ class PipelineOrchestrator:
         self._adapter_factory = adapter_factory or self._default_adapter
         self._journal_sync_lock = asyncio.Lock()
         self._flru_scan_lock = asyncio.Lock()
+        self._ops_alert_at: dict[str, float] = {}
         self.scan_reports = ScanReportStore(settings.database_path)
         self.kwork_inbox_seen = KworkInboxSeenStore(
             settings.kwork_inbox_seen_db or "data/kwork_inbox_seen.db"
@@ -432,6 +451,9 @@ class PipelineOrchestrator:
             )
         except FlruAuthError as exc:
             logger.error("flru_inbox_auth_failed: %s", exc)
+            await self._alert_ops_now(
+                "flru_inbox", "FL.ru inbox", str(exc) or "inbox auth failed"
+            )
             return {
                 "bootstrapped": 0,
                 "checked": 0,
@@ -439,8 +461,11 @@ class PipelineOrchestrator:
                 "notified": 0,
                 "errors": 1,
             }
-        except Exception:
+        except Exception as exc:
             logger.exception("flru_inbox_poll_failed")
+            await self._alert_ops_now(
+                "flru_inbox", "FL.ru inbox", str(exc) or "inbox poll failed"
+            )
             return {
                 "bootstrapped": 0,
                 "checked": 0,
@@ -474,6 +499,9 @@ class PipelineOrchestrator:
             )
         except KworkAuthError as exc:
             logger.error("kwork_inbox_auth_failed: %s", exc)
+            await self._alert_ops_now(
+                "kwork_inbox", "Kwork inbox", str(exc) or "inbox auth failed"
+            )
             return {
                 "bootstrapped": 0,
                 "checked": 0,
@@ -481,8 +509,11 @@ class PipelineOrchestrator:
                 "notified": 0,
                 "errors": 1,
             }
-        except Exception:
+        except Exception as exc:
             logger.exception("kwork_inbox_poll_failed")
+            await self._alert_ops_now(
+                "kwork_inbox", "Kwork inbox", str(exc) or "inbox poll failed"
+            )
             return {
                 "bootstrapped": 0,
                 "checked": 0,
@@ -502,6 +533,11 @@ class PipelineOrchestrator:
             )
         except YandexAuthError as exc:
             logger.error("yandex_inbox_auth_failed: %s", exc)
+            await self._alert_ops_now(
+                "yandex_inbox",
+                "Яндекс Услуги inbox",
+                str(exc) or "inbox auth failed",
+            )
             return {
                 "bootstrapped": 0,
                 "checked": 0,
@@ -509,8 +545,13 @@ class PipelineOrchestrator:
                 "notified": 0,
                 "errors": 1,
             }
-        except Exception:
+        except Exception as exc:
             logger.exception("yandex_inbox_poll_failed")
+            await self._alert_ops_now(
+                "yandex_inbox",
+                "Яндекс Услуги inbox",
+                str(exc) or "inbox poll failed",
+            )
             return {
                 "bootstrapped": 0,
                 "checked": 0,
@@ -737,11 +778,11 @@ class PipelineOrchestrator:
                     continue
 
                 source_stats.checked += 1
-                if outcome == "extract_fail":
+                if outcome in {"extract_fail", "design_source_skip"}:
                     totals["skipped"] += 1
                 else:
                     totals["scored"] += 1
-                if outcome == "stack_reject":
+                if outcome in {"stack_reject", "design_source_skip"}:
                     source_stats.rejected_stack += 1
                 elif outcome == "budget_reject":
                     source_stats.rejected_budget += 1
@@ -927,6 +968,9 @@ class PipelineOrchestrator:
                 score_txt = f" (score {int(score_val)}/10)"
             footer = f"⏭ Стек не подходит{score_txt}"
             listing.status = "rejected"
+        elif outcome == "design_source_skip":
+            footer = "⏭ дизайн → kwork_design_mp (или /force)"
+            listing.status = "rejected"
         elif outcome == "budget_reject":
             footer = "⏭ Бюджет: оценка выше потолка"
             listing.status = "rejected"
@@ -971,6 +1015,23 @@ class PipelineOrchestrator:
                 project_id,
                 listing.telegram_message_id,
             )
+
+    async def _alert_ops_now(self, key: str, title: str, message: str) -> None:
+        now = time.time()
+        last = float(self._ops_alert_at.get(key) or 0.0)
+        if last and (now - last) < 30 * 60:
+            logger.warning(
+                "ops_alert_throttled key=%s msg=%s",
+                key,
+                message[:200],
+            )
+            return
+        await self.review_service.tg_bot.notify(
+            f"⚠️ <b>{html.escape(title)}</b>\n"
+            f"<code>{html.escape(key)}</code>\n"
+            f"{html.escape(message[:400])}"
+        )
+        self._ops_alert_at[key] = now
 
     async def _alert_platform_down(
         self, platform: str, source_id: str, message: str
@@ -1501,6 +1562,29 @@ class PipelineOrchestrator:
             )
             return "extract_fail"
 
+        # Auto-scan only: Kwork IT/favorites must not IT-score design creatives.
+        # /force|/project|/tz (manual=True) bypass — user gets normal score + buttons.
+        # FL/Yandex never soft-skip here.
+        if (
+            not manual
+            and full.platform == "kwork"
+            and not is_design_mp_project(full)
+            and is_design_mp_content(f"{title}\n{desc}")
+        ):
+            logger.info(
+                "design_source_skip project_id=%s source=%s "
+                "reason=design-like brief on non-design kwork source",
+                full.project_id,
+                full.source_key,
+            )
+            self.repository.update_status(
+                full.platform,
+                full.source_key,
+                full.project_id,
+                "skipped",
+            )
+            return "design_source_skip"
+
         context = await asyncio.to_thread(self.lightrag.get_scoring_context, full)
         examples = await asyncio.to_thread(
             load_response_examples, self.settings.response_examples_dir
@@ -1720,6 +1804,9 @@ class PipelineOrchestrator:
                 settings=self.settings,
                 timeout=float(self.settings.evidence_timeout_seconds),
                 max_urls=int(self.settings.evidence_max_urls),
+                use_browser_fallback=bool(
+                    self.settings.evidence_browser_fallback
+                ),
             )
         except Exception as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -1792,12 +1879,17 @@ class PipelineOrchestrator:
             else None
         )
         listed = pick_listed_offer_price(offer.project, fair=fair_price, mix=mix)
-        price_hint: int | str | None = (
-            listed if listed > 0 else fair_price if fair_price > 0 else None
-        )
+        # TBD/negotiable: listed is labor MVP ask — never fall through to fair.
+        price_hint: int | str | None = listed if listed > 0 else None
+        neg = negotiable_params_from_settings(getattr(self, "settings", None))
+        if price_hint is None and fair_price > 0:
+            if not (neg.enabled and is_negotiable_budget(offer.project)):
+                price_hint = fair_price
         days_hint = suggest_delivery_days_for_scope(
             offer.project, volume=volume
         )
+        if neg.enabled and is_negotiable_budget(offer.project):
+            days_hint = mvp_days_hint(offer.project)
         gen = self.response_generator
         gen_with = getattr(gen, "generate_with_progress", None)
         if (
@@ -1831,9 +1923,14 @@ class PipelineOrchestrator:
                 project_type=offer.score.suggested_project_type,
             )
         text = finalize_response_text(text.strip(), offer.project)
-        text = ensure_budget_mismatch_note(
-            text, gap, seed=str(offer.project.project_id or "")
+        curator = is_curator_project(
+            offer.project, getattr(self, "settings", None)
         )
+        # Curator negotiable: keep stage-1 MVP ask; skip Kwork «бюджет занижен» notes.
+        if not (curator and neg.enabled and is_negotiable_budget(offer.project)):
+            text = ensure_budget_mismatch_note(
+                text, gap, seed=str(offer.project.project_id or "")
+            )
         if listed > 0:
             text = align_response_commercials(
                 text, price=listed, delivery_days=days_hint
@@ -2139,6 +2236,9 @@ class PipelineOrchestrator:
                     timeout=float(self.settings.evidence_timeout_seconds),
                     max_urls=int(self.settings.evidence_max_urls),
                     extra_candidates=extra,
+                    use_browser_fallback=bool(
+                        self.settings.evidence_browser_fallback
+                    ),
                 )
             except Exception as exc:
                 logger.exception(
@@ -2184,6 +2284,11 @@ class PipelineOrchestrator:
 
         if evidence_for_revise is not None:
             usage_issues = evidence_usage_issues(revised or "", evidence_for_revise)
+            usage_issues += site_probe_disclosure_issues(
+                revised or "",
+                f"{offer.project.title or ''}\n{offer.project.full_description or ''}",
+                evidence_for_revise,
+            )
             if usage_issues:
                 retry_instruction = (
                     f"{instruction}\nmust_fix: {'; '.join(usage_issues)}"
@@ -2272,6 +2377,14 @@ class PipelineOrchestrator:
             days = min(days, self.settings.quick_win_max_delivery_days)
         return days
 
+    def _skip_curator_budget_note(self, project: ProjectFull) -> bool:
+        neg = negotiable_params_from_settings(getattr(self, "settings", None))
+        return bool(
+            is_curator_project(project, getattr(self, "settings", None))
+            and neg.enabled
+            and is_negotiable_budget(project)
+        )
+
     @staticmethod
     def _align_offer_commercials(
         text: str,
@@ -2280,8 +2393,11 @@ class PipelineOrchestrator:
         delivery_days: int,
         gap: dict | None,
         seed: str | None = None,
+        skip_budget_mismatch_note: bool = False,
     ) -> str:
-        body = ensure_budget_mismatch_note(text, gap, seed=seed)
+        body = text
+        if not skip_budget_mismatch_note:
+            body = ensure_budget_mismatch_note(body, gap, seed=seed)
         body = align_response_commercials(
             body, price=int(price), delivery_days=int(delivery_days)
         )
@@ -2313,12 +2429,21 @@ class PipelineOrchestrator:
             response_price = prefer_response_price_when_no_budget(
                 project, 0, response_text or ""
             )
-            listed = (
-                response_price
-                or max(0, int(offer_price or 0))
-                or listed
-                or max(0, int(fair_price or 0))
-            )
+            neg = negotiable_params_from_settings(getattr(self, "settings", None))
+            if neg.enabled and is_negotiable_budget(project):
+                # TBD: response ask → labor MVP listed → offer; never fair.
+                listed = (
+                    response_price
+                    or listed
+                    or max(0, int(offer_price or 0))
+                )
+            else:
+                listed = (
+                    response_price
+                    or max(0, int(offer_price or 0))
+                    or listed
+                    or max(0, int(fair_price or 0))
+                )
         if gap is not None:
             gap = dict(gap)
             gap["fill_price"] = int(listed)
@@ -2399,6 +2524,7 @@ class PipelineOrchestrator:
             delivery_days=delivery_days,
             gap=gap,
             seed=str(offer.project_id or ""),
+            skip_budget_mismatch_note=self._skip_curator_budget_note(offer.project),
         )
         if response_text != (offer.response_text or ""):
             offer.response_text = response_text
@@ -2482,6 +2608,7 @@ class PipelineOrchestrator:
             delivery_days=delivery_days,
             gap=gap,
             seed=str(offer.project_id or ""),
+            skip_budget_mismatch_note=self._skip_curator_budget_note(offer.project),
         )
         if response_text != (offer.response_text or ""):
             offer.response_text = response_text
@@ -2508,24 +2635,25 @@ class PipelineOrchestrator:
         result = None
         last_msg = ""
         try:
-            ceiling = (
-                int(gap["ceiling"])
-                if gap
-                else parse_budget_ceiling_rub(offer.project)
-            )
-            # Gap: fair as полный объём; без gap — listed в коридоре заказа.
-            notify_price = gap_fair if gap else fill_price
-            if gap and ceiling is not None:
-                estimate_line = (
-                    f"Оценка полный объём: {format_rub_amount(notify_price)} ₽ "
-                    f"(потолок {format_rub_amount(ceiling)}) · "
-                    f"{delivery_days} дн."
+            # Same numbers as form/reply: MVP fill + expansion hint.
+            # Do NOT label market fair as «полный объём» (that confused 3278145:
+            # TG 200k vs reply MVP 13k / ориентир 30k).
+            hint = customer_expansion_hint_rub(gap) if gap else None
+            parts = [
+                f"В отклике MVP: {format_rub_amount(fill_price)} ₽"
+            ]
+            if hint is not None and int(hint) > int(fill_price):
+                parts.append(
+                    f"полный объём ориентир от {format_rub_amount(hint)} ₽"
                 )
-            else:
-                estimate_line = (
-                    f"Оценка: {format_rub_amount(notify_price)} ₽ "
-                    f"· {delivery_days} дн."
+            if gap_fair > 0 and (
+                hint is None or int(gap_fair) > int(hint) * 1.15
+            ):
+                parts.append(
+                    f"рынок ~{format_rub_amount(gap_fair)} ₽"
                 )
+            parts.append(f"{delivery_days} дн.")
+            estimate_line = " · ".join(parts)
             await self.review_service.tg_bot.notify(
                 f"⏳ Готовлю отклик: {html.escape(offer.title)}\n{estimate_line}"
             )
@@ -2599,6 +2727,9 @@ class PipelineOrchestrator:
                             delivery_days=delivery_days,
                             gap=gap,
                             seed=str(offer.project_id or ""),
+                            skip_budget_mismatch_note=self._skip_curator_budget_note(
+                                offer.project
+                            ),
                         )
                         offer.response_text = response_text
                         self.review_service.store.save(offer)
@@ -2724,6 +2855,8 @@ class PipelineOrchestrator:
         price = item.price
         delivery_days = item.delivery_days
         flru_guest_fallback = False
+        scrape_fallback_error: str | None = None
+        scrape_fallback_label = ""
         if platform == "kwork":
             try:
                 snap = await asyncio.to_thread(
@@ -2739,26 +2872,52 @@ class PipelineOrchestrator:
                     description="", ok=False, error=f"read_exception: {exc}"
                 )
             if snap.ok and (snap.description or "").strip():
-                response_text = snap.description.strip()
-                if snap.price:
-                    price = snap.price
-                if snap.delivery_days is not None:
-                    delivery_days = snap.delivery_days
-                item.response_text = response_text
-                item.price = price
-                item.delivery_days = delivery_days
-                self.prepared_store.save(item)
-                logger.info(
-                    "journal_confirm_used_kwork_text project_id=%s len=%d",
-                    project_id,
-                    len(response_text),
+                scraped = snap.description.strip()
+                keep_reason = self._journal_keep_prepared_reason(
+                    item.response_text, scraped
                 )
-            elif snap.error:
+                if keep_reason:
+                    logger.info(
+                        "journal_confirm_kwork_kept_prepared_%s project_id=%s "
+                        "scraped_len=%d prepared_len=%d",
+                        keep_reason,
+                        project_id,
+                        len(scraped),
+                        len((item.response_text or "").strip()),
+                    )
+                    if snap.price:
+                        price = snap.price
+                        item.price = price
+                    if snap.delivery_days is not None:
+                        delivery_days = snap.delivery_days
+                        item.delivery_days = delivery_days
+                    self.prepared_store.save(item)
+                else:
+                    response_text = scraped
+                    if snap.price:
+                        price = snap.price
+                    if snap.delivery_days is not None:
+                        delivery_days = snap.delivery_days
+                    item.response_text = response_text
+                    item.price = price
+                    item.delivery_days = delivery_days
+                    self.prepared_store.save(item)
+                    logger.info(
+                        "journal_confirm_used_kwork_text project_id=%s len=%d",
+                        project_id,
+                        len(response_text),
+                    )
+            else:
+                err = str(snap.error or "").strip() or (
+                    "empty scrape" if snap.ok else "not_ok"
+                )
                 logger.warning(
                     "journal_confirm_fallback_prepared project_id=%s err=%s",
                     project_id,
-                    snap.error,
+                    err,
                 )
+                scrape_fallback_error = err
+                scrape_fallback_label = "Kwork"
         elif platform == "yandex_uslugi":
             try:
                 ysnap = await asyncio.to_thread(
@@ -2776,23 +2935,46 @@ class PipelineOrchestrator:
                     ok=False, error=f"read_exception: {exc}"
                 )
             if ysnap.ok and (ysnap.description or "").strip():
-                response_text = ysnap.description.strip()
-                if ysnap.price:
-                    price = ysnap.price
-                item.response_text = response_text
-                item.price = price
-                self.prepared_store.save(item)
-                logger.info(
-                    "journal_confirm_used_yandex_text project_id=%s len=%d",
-                    project_id,
-                    len(response_text),
+                scraped = ysnap.description.strip()
+                keep_reason = self._journal_keep_prepared_reason(
+                    item.response_text, scraped
                 )
-            elif ysnap.error:
+                if keep_reason:
+                    logger.info(
+                        "journal_confirm_yandex_kept_prepared_%s project_id=%s "
+                        "scraped_len=%d prepared_len=%d",
+                        keep_reason,
+                        project_id,
+                        len(scraped),
+                        len((item.response_text or "").strip()),
+                    )
+                    if ysnap.price:
+                        price = ysnap.price
+                        item.price = price
+                    self.prepared_store.save(item)
+                else:
+                    response_text = scraped
+                    if ysnap.price:
+                        price = ysnap.price
+                    item.response_text = response_text
+                    item.price = price
+                    self.prepared_store.save(item)
+                    logger.info(
+                        "journal_confirm_used_yandex_text project_id=%s len=%d",
+                        project_id,
+                        len(response_text),
+                    )
+            else:
+                err = str(ysnap.error or "").strip() or (
+                    "empty scrape" if ysnap.ok else "not_ok"
+                )
                 logger.warning(
                     "journal_confirm_yandex_fallback_prepared project_id=%s err=%s",
                     project_id,
-                    ysnap.error,
+                    err,
                 )
+                scrape_fallback_error = err
+                scrape_fallback_label = "Яндекс Услуги"
         elif platform == "flru":
             try:
                 fsnap = await asyncio.to_thread(
@@ -2810,22 +2992,45 @@ class PipelineOrchestrator:
                     ok=False, error=f"read_exception: {exc}"
                 )
             if fsnap.ok and (fsnap.description or "").strip():
-                response_text = fsnap.description.strip()
-                if fsnap.price:
-                    price = fsnap.price
-                if fsnap.delivery_days is not None:
-                    delivery_days = fsnap.delivery_days
-                item.response_text = response_text
-                item.price = price
-                item.delivery_days = delivery_days
-                self.prepared_store.save(item)
-                logger.info(
-                    "journal_confirm_used_flru_text project_id=%s len=%d",
-                    project_id,
-                    len(response_text),
+                scraped = fsnap.description.strip()
+                keep_reason = self._journal_keep_prepared_reason(
+                    item.response_text, scraped
                 )
-            elif fsnap.error:
-                err = str(fsnap.error)
+                if keep_reason:
+                    logger.info(
+                        "journal_confirm_flru_kept_prepared_%s project_id=%s "
+                        "scraped_len=%d prepared_len=%d",
+                        keep_reason,
+                        project_id,
+                        len(scraped),
+                        len((item.response_text or "").strip()),
+                    )
+                    if fsnap.price:
+                        price = fsnap.price
+                        item.price = price
+                    if fsnap.delivery_days is not None:
+                        delivery_days = fsnap.delivery_days
+                        item.delivery_days = delivery_days
+                    self.prepared_store.save(item)
+                else:
+                    response_text = scraped
+                    if fsnap.price:
+                        price = fsnap.price
+                    if fsnap.delivery_days is not None:
+                        delivery_days = fsnap.delivery_days
+                    item.response_text = response_text
+                    item.price = price
+                    item.delivery_days = delivery_days
+                    self.prepared_store.save(item)
+                    logger.info(
+                        "journal_confirm_used_flru_text project_id=%s len=%d",
+                        project_id,
+                        len(response_text),
+                    )
+            else:
+                err = str(fsnap.error or "").strip() or (
+                    "empty scrape" if fsnap.ok else "not_ok"
+                )
                 logger.warning(
                     "journal_confirm_flru_fallback_prepared project_id=%s err=%s",
                     project_id,
@@ -2838,6 +3043,9 @@ class PipelineOrchestrator:
                         "hint=deploy/flru_login_interactive.py",
                         project_id,
                     )
+                else:
+                    scrape_fallback_error = err
+                    scrape_fallback_label = "FL.ru"
 
         journal_status, journal_result = journal_status_for_confirm(platform)
         try:
@@ -2898,18 +3106,40 @@ class PipelineOrchestrator:
                 "\n⚠️ FL.ru guest/not_logged_in — записан prepared-черновик. "
                 "Обнови сессию: deploy/flru_login_interactive.py"
             )
+        elif scrape_fallback_error:
+            short_err = " ".join(scrape_fallback_error.split())
+            if len(short_err) > 160:
+                short_err = short_err[:157] + "..."
+            journal_note += (
+                f"\n⚠️ {html.escape(scrape_fallback_label)}: не удалось снять "
+                f"текст отклика ({html.escape(short_err)}). "
+                f"В журнал записан черновик. "
+                f"project_id={html.escape(str(project_id))}"
+            )
         await self.review_service.tg_bot.notify(journal_note)
         logger.info("journal_confirmed project_id=%s row=%s", project_id, row)
+
+    @staticmethod
+    def _journal_keep_prepared_reason(prepared: str, scraped: str) -> str | None:
+        """Keep prepared text when scrape is collapsed UI or much shorter."""
+        prep = (prepared or "").strip()
+        scr = (scraped or "").strip()
+        if not scr:
+            return None
+        if re.search(r"показать\s+весь\s+текст", scr, flags=re.I):
+            return "truncated"
+        if len(prep) >= 200 and len(scr) < 0.5 * len(prep):
+            return "longer"
+        return None
 
     def _fetch_submitted_offer_text(self, project_id: str) -> OfferFormSnapshot:
         storage = (self.settings.kwork_storage_state or "").strip() or None
         browser = get_browser_client(self.settings, storage_state_path=storage)
         try:
             if pair := self.settings.kwork_credentials():
-                if not is_logged_in(browser):
-                    ensure_logged_in(
-                        browser, KworkCredentials(login=pair[0], password=pair[1])
-                    )
+                ensure_logged_in(
+                    browser, KworkCredentials(login=pair[0], password=pair[1])
+                )
             return read_submitted_offer_text(browser, project_id)
         finally:
             close_browser_client(browser)
@@ -3436,6 +3666,14 @@ class PipelineOrchestrator:
         elif outcome == "stack_reject":
             await self.review_service.tg_bot.notify(
                 f"⏭ Пропущено (не наш стек): {html.escape(full.title)}"
+            )
+        elif outcome == "design_source_skip":
+            await self.review_service.tg_bot.notify(
+                f"⏭ Похоже на дизайн (маршрут kwork_design_mp): "
+                f"{html.escape(full.title)}\n"
+                f"Жди карточку из design_mp или /force "
+                f"<code>{html.escape(full.project_id)}</code> "
+                f"для обычного score + Откликнуть/Пропустить."
             )
         return {"project_id": full.project_id, "outcome": outcome}
 
