@@ -1,0 +1,14 @@
+{
+  "flow": "GenerateReplyWithTautologyGate",
+  "steps": [
+    "DraftWriter -> draft",
+    "humanize -> draft",
+    "repair budget note if needed",
+    "local_issues = near_duplicate + tautology + checklist",
+    "LogicCritic(local_issues)",
+    "if logic pass: ExpertReviewer",
+    "if tautology/near_duplicate: expert revise_draft",
+    "revise DraftWriter with must_fix: collapse scope to one MVP line; keep buyer_questions",
+    "after cycle limit: pick best candidate still carrying leftover issues"
+  ]
+}

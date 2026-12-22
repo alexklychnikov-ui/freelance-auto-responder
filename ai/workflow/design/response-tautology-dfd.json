@@ -1,0 +1,6 @@
+{
+  "process": "TautologyGate",
+  "in": ["response_text", "buyer_questions"],
+  "out": ["tautology:scope_restatement", "near_duplicate_paragraphs", "expert.must_fix"],
+  "stores": []
+}

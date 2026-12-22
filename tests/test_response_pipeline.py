@@ -26,9 +26,17 @@ from src.analyzer.response_pipeline import (
     draft_too_short_for_questions,
     force_logic_fail_for_questions,
     format_limit_message,
+    collapse_repeated_scope,
+    near_duplicate_issues,
     soft_banned_issues,
+    tautology_issues,
     task_match_issues,
     _buyer_first_name,
+)
+from src.analyzer.curator_prompts import (
+    CURATOR_DRAFT_SYSTEM_PROMPT,
+    CURATOR_EXPERT_REVIEWER_PROMPT,
+    CURATOR_LOGIC_CRITIC_PROMPT,
 )
 from tests.test_project_brief_checklist import (
     _YANDEX_347BC2FC_BAD,
@@ -99,7 +107,6 @@ def _project_non_kwork(*, full_description: str) -> ProjectFull:
 
 SAMPLE_DRAFT = (
     "Здравствуйте! Сделаю Telegram-бота под заявки менеджеру: каталог, форма и уведомление.\n"
-    "Сделаю на aiogram + SQLite, сценарий: заявка уходит менеджеру.\n"
     "Срок — 5–7 дней. Стоимость — от 20 000 ₽.\n"
     "Если подход ок — напишите, согласуем старт."
 )
@@ -715,6 +722,11 @@ def test_draft_prompts_include_human_voice_rules() -> None:
     assert HUMAN_VOICE_DRAFT_RULES in HUMANIZE_SYSTEM_PROMPT
     assert "ритм" in HUMANIZE_SYSTEM_PROMPT
     assert "«—»" in HUMANIZE_SYSTEM_PROMPT or "замени" in HUMANIZE_SYSTEM_PROMPT.lower()
+    humanize_low = HUMANIZE_SYSTEM_PROMPT.lower()
+    assert "сжать" in humanize_low or "повтор" in humanize_low
+    assert "mvp" in humanize_low
+    assert "buyer_questions" in HUMANIZE_SYSTEM_PROMPT
+    assert "не разворачивай второй список" in humanize_low
 
 
 def test_local_issues_stage_deliverable_and_timeline() -> None:
@@ -1946,4 +1958,289 @@ def test_format_limit_message_lists_remaining_issues() -> None:
     trimmed = format_limit_message(4, [f"issue_{i}" for i in range(10)])
     assert "issue_3" not in trimmed
     assert "нет замечаний" in format_limit_message(2, [])
+
+
+_TAUTOLOGY_3279511 = """\
+Здравствуйте!
+
+    Сначала зафиксирую саму цепочку: бот на aiogram принимает фото, через Vision API вытаскивает ID и дату, потом сверяет эти поля с реестром и возвращает вердикт.
+
+    Сделаю на Python, в рамках основного сценария MVP: приём фото, разбор Vision API, сверка ID/даты с реестром.
+
+    Срок: 5 дн. Стоимость: 10 000 ₽. В эту сумму входит MVP: бот принимает фото, вытаскивает ID и дату, сверяет с реестром.
+
+    Если подход ок - напишите, согласуем старт.
+"""
+
+_TAUTOLOGY_PARAPHRASE = """\
+Здравствуйте!
+
+    Сначала зафиксирую саму цепочку: бот на aiogram принимает фото, через Vision API вытаскивает ID и дату, потом сверяет эти поля с реестром и возвращает вердикт.
+
+    Сделаю на Python + aiogram, в рамках MVP: приём фото, разбор Vision API, сверка ID/даты с реестром и ответ пользователю.
+
+    Срок: 5 дн. Стоимость: 10000 ₽.
+"""
+
+_COMPACT_SCOPE_ONCE = """\
+Здравствуйте!
+Сделаю MVP, в который входит приём фото, разбор Vision API и сверка ID/даты с реестром. Аналогичное уже делал, примеры покажу в чате.
+Срок: 5 дн. Стоимость: 10 000 ₽.
+Если пришлёте пример фото - сразу проверю формат.
+"""
+
+_QA_NEW_FACTS = """\
+Здравствуйте!
+Сделаю бота: приём фото, Vision API, сверка с реестром.
+Стоимость 10 000 ₽, срок 5 дн.
+Что входит в стоимость: исходники, инструкция, деплой на ваш сервер.
+После запуска хостинг около 1 500 ₽/мес. Стек: Python, aiogram.
+Напишите, с чего начать - зафиксируем объём и срок.
+"""
+
+
+_TAUTOLOGY_3267633 = """\
+Здравствуйте!
+
+    Сначала зафиксирую схему выгрузки под Opencart v3: парсер должен собрать карточки электронных компонентов и на выходе дать чистый CSV со столбцами _CATEGORY_, _NAME_, _SKU_. SKU генерируется из наименования, цена пересчитывается в рубли по формуле и округляется, ссылки на изображения очищаются от меток.
+
+    По первому этапу настрою шаблон обработки для одного согласованного ресурса и отдам готовый файл. Туда войдут: разбор карточки, приведение бренда и категории, очистка image URL, генерация артикула.
+
+    Делал похожие выгрузки. Близкий пример разберу в переписке. Срок: 7 дн. Стоимость: 9 000 ₽, в эту сумму входит MVP для одного источника с готовым CSV под основной сценарий импорта.
+
+    Если пришлёте 1 целевой сайт, я сразу набросаю план обработки.
+"""
+
+_TAUTOLOGY_SYNONYM = (
+    "Здравствуйте!\n"
+    "Сначала сделаю парсер: соберёт карточки, CSV и очистку картинок.\n"
+    "В MVP войдёт разбор карточек, CSV и очистка картинок.\n"
+    "Срок: 5 дн. Стоимость: 10000 ₽."
+)
+
+_STACK_ONLY = (
+    "Здравствуйте! Сделаю бота на Python и aiogram для заявок.\n"
+    "Стек: Python, aiogram, FastAPI.\n"
+    "Срок: 5 дн. Стоимость: 20 000 ₽."
+)
+
+
+def test_tautology_flags_3279511_and_paraphrase() -> None:
+    assert tautology_issues(_TAUTOLOGY_3279511) == ["tautology:scope_restatement"]
+    assert tautology_issues(_TAUTOLOGY_PARAPHRASE) == ["tautology:scope_restatement"]
+    assert tautology_issues(_TAUTOLOGY_3267633) == ["tautology:scope_restatement"]
+    assert tautology_issues(_TAUTOLOGY_SYNONYM) == ["tautology:scope_restatement"]
+
+
+def test_tautology_skips_compact_and_qa_new_facts() -> None:
+    assert tautology_issues(_COMPACT_SCOPE_ONCE) == []
+    assert tautology_issues(_QA_NEW_FACTS) == []
+    assert tautology_issues(SAMPLE_DRAFT) == []
+    assert tautology_issues(_STACK_ONLY) == []
+    compact_user = (
+        "Здравствуйте! Сделаю MVP в который входит A, B и C. "
+        "Аналогичное уже делал, примеры покажу."
+    )
+    assert tautology_issues(compact_user) == []
+
+
+def test_near_duplicate_subscriptions_still_flagged() -> None:
+    text = (
+        "Добрый день!\n"
+        "Бот будет проверять подписки пользователей перед доступом.\n"
+        "Также настрою отдельную проверку подписок в админке.\n"
+        "Плюс добавлю модуль подписок для повторного контроля доступа.\n"
+        "Срок: 5 дн. Стоимость от 20 000 ₽."
+    )
+    assert "near_duplicate_paragraphs" in near_duplicate_issues(text)
+
+
+def test_local_issues_include_tautology_for_kwork_and_curator() -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    kwork_issues = pipe._local_issues(_TAUTOLOGY_PARAPHRASE, _project())
+    assert "tautology:scope_restatement" in kwork_issues
+    curator = ProjectFull(
+        platform="telegram",
+        source_key="tz_manual",
+        project_id="curator-taut-1",
+        url="tz://curator-taut-1",
+        title="Бот проверки фото",
+        full_description=(
+            "Заявка от куратора Zerocoder.\n"
+            "Бот принимает фото и сверяет ID с реестром."
+        ),
+    )
+    curator_issues = pipe._local_issues(_TAUTOLOGY_PARAPHRASE, curator)
+    assert "tautology:scope_restatement" in curator_issues
+
+
+def test_expert_force_revise_on_tautology_even_if_llm_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+
+    def fake_json(
+        *,
+        system: str,
+        user: dict,
+        project_id: str,
+        temperature: float = 0.2,
+        model: str | None = None,
+    ):
+        return {
+            "verdict": "pass",
+            "score": 9,
+            "feedback": "ok",
+            "must_fix": [],
+        }
+
+    monkeypatch.setattr(pipe, "_openai_json", fake_json)
+    expert = pipe._expert_review(
+        _TAUTOLOGY_PARAPHRASE, {"verdict": "pass"}, _project()
+    )
+    assert expert["verdict"] == "revise_draft"
+    assert "tautology:scope_restatement" in expert["must_fix"]
+
+
+def test_prompts_mention_tautology_and_keep_buyer_questions() -> None:
+    for prompt in (
+        DRAFT_SYSTEM_PROMPT,
+        DEFAULT_DRAFT_SYSTEM_PROMPT,
+        CURATOR_DRAFT_SYSTEM_PROMPT,
+    ):
+        assert "ОДИН раз" in prompt or "один раз" in prompt
+        assert "buyer_questions" in prompt
+        assert "сначала сделаю" in prompt.lower() or "один раз" in prompt.lower()
+    for prompt in (
+        LOGIC_CRITIC_PROMPT,
+        DEFAULT_LOGIC_CRITIC_PROMPT,
+        CURATOR_LOGIC_CRITIC_PROMPT,
+    ):
+        assert "tautology" in prompt.lower()
+        assert "перефраз ок" not in prompt.lower()
+        assert "buyer_questions" in prompt
+        assert "явный ответ" in prompt.lower() or "каждый пункт" in prompt.lower()
+    for prompt in (
+        EXPERT_REVIEWER_PROMPT,
+        DEFAULT_EXPERT_REVIEWER_PROMPT,
+        CURATOR_EXPERT_REVIEWER_PROMPT,
+    ):
+        assert "tautology" in prompt.lower()
+        assert "MVP" in prompt
+        assert "buyer_questions" in prompt
+        assert "одной строк" in prompt.lower() or "одну строк" in prompt.lower()
+
+
+def test_draft_soft_retry_collapses_tautology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    calls: list[dict] = []
+
+    def fake_text(
+        *,
+        system: str,
+        user: dict,
+        project_id: str,
+        temperature: float = 0.75,
+        model: str | None = None,
+    ):
+        calls.append(user)
+        if len(calls) == 1:
+            return _TAUTOLOGY_PARAPHRASE
+        return _COMPACT_SCOPE_ONCE
+
+    monkeypatch.setattr(pipe, "_openai_text", fake_text)
+    out = pipe._draft(_project(), "ctx")
+    assert len(calls) == 2
+    note = str((calls[1].get("feedback") or {}).get("note") or "")
+    assert "buyer_questions" in note
+    assert "один раз" in note
+    assert "приём фото" in out
+
+
+def test_collapse_repeated_scope_keeps_first_listing_and_qa() -> None:
+    collapsed = collapse_repeated_scope(_TAUTOLOGY_PARAPHRASE)
+    assert tautology_issues(collapsed) == []
+    assert "Сначала зафиксирую саму цепочку" in collapsed
+    assert collapsed.lower().count("vision") == 1
+    qa = collapse_repeated_scope(_QA_NEW_FACTS)
+    assert "исходники" in qa
+    assert "1 500" in qa
+    assert collapse_repeated_scope(_COMPACT_SCOPE_ONCE) == _COMPACT_SCOPE_ONCE
+    assert "Что входит" in qa
+
+
+_QA_RESTATE = """\
+Здравствуйте!
+Сделаю бота: приём фото, Vision API, сверка с реестром.
+Стоимость 10 000 ₽, срок 5 дн.
+Что входит в стоимость: приём фото, Vision API и сверка с реестром.
+Напишите, с чего начать.
+"""
+
+
+def _qa_checklist_project() -> ProjectFull:
+    return ProjectFull(
+        platform="yandex_uslugi",
+        source_key="yandex_uslugi",
+        project_id="qa-collapse-1",
+        url="https://uslugi.yandex.ru/orders/qa-collapse-1",
+        title="Бот проверки фото",
+        full_description=(
+            "Нужен бот. Просьба в отклике сразу указать:"
+            "ориентировочную стоимость разработки;"
+            "срок;что входит в стоимость;"
+            "какие будут обязательные расходы после запуска"
+        ),
+        desired_budget="10000",
+    )
+
+
+def test_collapse_keeps_buyer_question_inclusion_answer() -> None:
+    collapsed = collapse_repeated_scope(_QA_RESTATE)
+    assert "Что входит" in collapsed
+    assert "стоимость" in collapsed.lower()
+    mixed = collapse_repeated_scope(_QA_NEW_FACTS)
+    assert "Что входит" in mixed
+    assert "исходники" in mixed
+    assert collapse_repeated_scope(_QA_NEW_FACTS) == _QA_NEW_FACTS
+    project = _qa_checklist_project()
+    before = buyer_checklist_issues(project, _QA_RESTATE)
+    after = buyer_checklist_issues(project, collapsed)
+    if "checklist:входит" not in before:
+        assert "checklist:входит" not in after
+    mixed_before = buyer_checklist_issues(project, _QA_NEW_FACTS)
+    mixed_after = buyer_checklist_issues(project, mixed)
+    if "checklist:входит" not in mixed_before:
+        assert "checklist:входит" not in mixed_after
+    paraphrase = collapse_repeated_scope(_TAUTOLOGY_PARAPHRASE)
+    assert "в рамках MVP" not in paraphrase
+    assert tautology_issues(paraphrase) == []
+
+
+def test_repair_local_issues_collapses_tautology_before_logic() -> None:
+    pipe = ResponsePipeline(_settings(), http_client=MagicMock())
+    repaired, issues = pipe._repair_local_issues(_TAUTOLOGY_PARAPHRASE, _project())
+    assert "tautology:scope_restatement" not in issues
+    assert tautology_issues(repaired) == []
+    assert "Сначала зафиксирую саму цепочку" in repaired
+    assert "Срок" in repaired or "срок" in repaired.lower()
+
+
+def test_cycle_limit_collapses_tautology_before_return(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipe = ResponsePipeline(
+        _settings(response_max_cycles=1, response_stagnation_limit=9),
+        http_client=MagicMock(),
+    )
+    monkeypatch.setattr(
+        pipe, "_openai_text", _text_by_generation([_TAUTOLOGY_PARAPHRASE])
+    )
+    monkeypatch.setattr(pipe, "_openai_json", _logic_fail_json)
+    out = pipe.generate(_project(), "ctx")
+    assert tautology_issues(out) == []
+    assert "Сначала зафиксирую саму цепочку" in out
+    assert "Срок" in out or "срок" in out.lower()
 

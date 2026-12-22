@@ -440,6 +440,74 @@ def _pick_mismatch_variant(variants: tuple[str, ...], *, seed: str | None, fill:
     return variants[idx]
 
 
+_MISMATCH_SHORT_WITH_HINT: tuple[str, ...] = (
+    (
+        "В бюджете заказа ({fill} ₽) это MVP. "
+        "Полный объём — ориентир от {hint} ₽, если захотите расширить."
+    ),
+    (
+        "В указанном бюджете ({fill} ₽) это MVP. "
+        "Полный объём — ориентир от {hint} ₽, если решите расширить."
+    ),
+)
+_MISMATCH_SHORT_SOFT: tuple[str, ...] = (
+    (
+        "В бюджете заказа ({fill} ₽) это MVP. "
+        "Расширение сверх MVP обсудим отдельно."
+    ),
+    (
+        "В указанном бюджете ({fill} ₽) это MVP. "
+        "Расширение объёма обсудим отдельно."
+    ),
+)
+_SCOPE_CUE_RE = re.compile(
+    r"\bmvp\b|входит|войд\w*|что\s+входит|"
+    r"основн\w+\s+сценари\w*|базов\w+\s+сценари\w*",
+    flags=re.IGNORECASE,
+)
+_SCOPE_COLON_LIST_RE = re.compile(
+    r"(?:\bmvp\b|входит|войд\w*|что\s+входит|"
+    r"основн\w+\s+сценари\w*|базов\w+\s+сценари\w*)"
+    r"\s*:\s*\S",
+    flags=re.IGNORECASE,
+)
+
+
+def draft_has_scope_item_listing(text: str) -> bool:
+    body = text or ""
+    if _SCOPE_COLON_LIST_RE.search(body):
+        return True
+    for sent in re.split(r"[.\n]+", body):
+        cue = _SCOPE_CUE_RE.search(sent)
+        if cue is None:
+            continue
+        tail = sent[cue.end() :]
+        if tail.count(",") >= 2:
+            return True
+        if tail.count(",") >= 1 and re.search(r"\sи\s", tail, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def format_short_budget_mismatch_sentence(
+    gap: dict,
+    *,
+    seed: str | None = None,
+) -> str:
+    listed = int(gap.get("fill_price") or gap["ceiling"])
+    fill = format_rub_amount(listed)
+    hint = customer_expansion_hint_rub(gap)
+    if hint is not None:
+        tmpl = _pick_mismatch_variant(
+            _MISMATCH_SHORT_WITH_HINT, seed=seed, fill=fill, hint=hint
+        )
+        return tmpl.format(fill=fill, hint=format_rub_amount(hint))
+    tmpl = _pick_mismatch_variant(
+        _MISMATCH_SHORT_SOFT, seed=seed, fill=fill, hint=None
+    )
+    return tmpl.format(fill=fill)
+
+
 _TZ_SCOPE_VOLUME_RE = re.compile(
     r"(?P<num>\d[\d\s\u00a0]{0,8})\s*"
     r"(?P<unit>контакт\w*|запис\w*|страниц\w*|экран\w*|таблиц\w*|строк\w*|лид\w*|штук|шт\.?)",
@@ -654,6 +722,20 @@ def _join_prefix_note_suffix(prefix: str, note: str, suffix: str) -> str:
     return "\n\n".join(parts)
 
 
+def _mismatch_note_for_body(
+    body: str,
+    gap: dict,
+    *,
+    seed: str | None = None,
+    scope_volume: str | None = None,
+) -> str:
+    if draft_has_scope_item_listing(body) and not (scope_volume or "").strip():
+        return format_short_budget_mismatch_sentence(gap, seed=seed)
+    return format_budget_mismatch_sentence(
+        gap, seed=seed, scope_volume=scope_volume
+    )
+
+
 def _normalize_mismatch_note_block(
     body: str,
     gap: dict,
@@ -666,8 +748,8 @@ def _normalize_mismatch_note_block(
     Always keep text outside the replaced block (prefix AND suffix). Old code
     dropped suffix when the scope note sat at the start → stub-only responses.
     """
-    note = format_budget_mismatch_sentence(
-        gap, seed=seed, scope_volume=scope_volume
+    note = _mismatch_note_for_body(
+        body, gap, seed=seed, scope_volume=scope_volume
     )
     block_m = None
     for m in _MISMATCH_BLOCK_RE.finditer(body):
@@ -727,8 +809,8 @@ def ensure_budget_mismatch_note(
     if response_defers_price_or_days(body):
         return body
     scope_volume = extract_tz_scope_volume(tz_text)
-    note = format_budget_mismatch_sentence(
-        gap, seed=seed, scope_volume=scope_volume
+    note = _mismatch_note_for_body(
+        body, gap, seed=seed, scope_volume=scope_volume
     )
     if response_has_budget_discuss_note(body):
         rewritten = _normalize_mismatch_note_block(

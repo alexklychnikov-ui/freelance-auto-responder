@@ -1,0 +1,12 @@
+{
+  "system": "Freelance Auto-Responder",
+  "container": "ResponsePipeline",
+  "component": "TautologyGate",
+  "responsibility": [
+    "Detect near-duplicate and paraphrased restatement of the same MVP/scope",
+    "Feed local_issues into LogicCritic",
+    "Force ExpertReviewer revise_draft on tautology/near_duplicate",
+    "Preserve buyer_questions, price, days, CTA"
+  ],
+  "neighbors": ["DraftWriter", "LogicCritic", "ExpertReviewer", "budget mismatch note repair"]
+}

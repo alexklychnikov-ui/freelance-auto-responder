@@ -1,0 +1,80 @@
+{
+  "version": "1.0.0",
+  "stage": "planning",
+  "feature": "response-tautology-gate",
+  "phases": [
+    {
+      "id": "T1",
+      "name": "Deterministic tautology detector",
+      "goal": "Flag paraphrased restatement of the same MVP/scope, not only 0.72 token overlap",
+      "inputs": ["response_pipeline.py near_duplicate_issues", "journal samples 3279511/3280047"],
+      "actions": [
+        "Add tautology_issues(text) that catches early solution paragraph vs later MVP/price inclusion restatement",
+        "Keep existing near_duplicate_issues",
+        "Do not flag a compact reply that states scope once and then answers buyer questions with new facts"
+      ],
+      "checks": [
+        "3279511-like text returns tautology:scope_restatement or near_duplicate_paragraphs",
+        "compact MVP+examples+price+days returns []",
+        "Q&A reply covering cost/days/hosting with one inclusion list returns []"
+      ],
+      "result": "detector + unit tests",
+      "rollback": "revert detector function only"
+    },
+    {
+      "id": "T2",
+      "name": "Wire last reviewer and revise notes",
+      "goal": "ExpertReviewer cannot pass tautology; revise keeps questions",
+      "inputs": ["T1 detector", "Kwork/default/curator expert+logic prompts"],
+      "actions": [
+        "Include tautology_issues in _local_issues for curator and non-curator",
+        "Expert prompts: auto-revise tautology / same scope twice / near repeats; collapse to one MVP line; keep buyer_questions",
+        "Logic prompts: fail tautology/repeats",
+        "Draft prompts: say scope once; do not restate the same list in MVP/price note",
+        "_expert_review force revise_draft and must_fix if tautology or near_duplicate present",
+        "draft soft_retry and revise feedback: if near_duplicate/tautology, instruct collapse; do not drop buyer_questions"
+      ],
+      "checks": [
+        "prompt strings contain tautology/repeat instruction",
+        "mocked expert pass is overridden when draft is tautological",
+        "unanswered buyer_questions still fail logic"
+      ],
+      "result": "pipeline wiring",
+      "rollback": "revert prompt/wiring changes"
+    },
+    {
+      "id": "T3",
+      "name": "Budget note without second item list",
+      "goal": "Mismatch note stays, but does not restate MVP contents already listed",
+      "inputs": ["kwork_pricing ensure_budget_mismatch_note", "T2"],
+      "actions": [
+        "If draft already lists inclusion/MVP contents, appended note stays short and does not enumerate the same items",
+        "Keep response_has_budget_discuss_note / budget_mismatch_issues passing"
+      ],
+      "checks": [
+        "existing pricing tests still pass",
+        "repaired mismatch draft is not a second full scope dump"
+      ],
+      "result": "shorter mismatch note path",
+      "rollback": "revert pricing note change if tests fail"
+    },
+    {
+      "id": "T4",
+      "name": "QA and deploy",
+      "goal": "Tests green; VPS uses new reviewer",
+      "inputs": ["T1-T3"],
+      "actions": [
+        "pytest targeted pipeline/curator/pricing tests",
+        "deploy changed analyzer/pricing files to VPS and restart daemon",
+        "do not rewrite old journal rows"
+      ],
+      "checks": [
+        "pytest passed",
+        "VPS service active",
+        "remote import of tautology_issues works"
+      ],
+      "result": "live reviewer check",
+      "rollback": "restore previous VPS files and restart"
+    }
+  ]
+}

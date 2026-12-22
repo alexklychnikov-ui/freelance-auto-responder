@@ -23,6 +23,7 @@ from src.adapters.kwork_pricing import (
     response_has_budget_discuss_note,
     round_rub_100,
     suggest_offer_price,
+    draft_has_scope_item_listing,
 )
 from src.models import ProjectFull
 from src.pipeline.orchestrator import PipelineOrchestrator
@@ -777,3 +778,26 @@ def test_align_unifies_mismatch_fill_single_newline() -> None:
     assert "(4 200 ₽)" in out2
     assert "5 200" not in out2
     assert "5 600" in out2
+
+
+def test_mismatch_note_stays_short_when_scope_already_listed() -> None:
+    gap = {
+        "ceiling": 1500,
+        "fair_price": 20_000,
+        "fill_price": 1500,
+        "ratio": 13.3333,
+    }
+    draft = (
+        "Здравствуйте! Сделаю MVP: приём фото, разбор Vision API, сверка с реестром.\n"
+        "Срок: 5 дн. Стоимость: от 1 500 ₽."
+    )
+    assert draft_has_scope_item_listing(draft) is True
+    assert draft_has_scope_item_listing("Сделаю MVP бота. Срок: 5 дн.") is False
+    out = ensure_budget_mismatch_note(draft, gap, seed="listed")
+    assert response_has_budget_discuss_note(out)
+    assert out.lower().count("vision") == 1
+    assert out.lower().count("реестр") == 1
+    assert "приём фото" in out
+    out2 = ensure_budget_mismatch_note(out, gap, seed="listed")
+    assert out2 == out.rstrip()
+    assert budget_mismatch_issues(out, gap) == []

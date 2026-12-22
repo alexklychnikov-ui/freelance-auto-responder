@@ -433,7 +433,9 @@ HUMANIZE_SYSTEM_PROMPT = f"""\
 
 СОХРАНИ полностью: смысл, факты, цифры цены и сроки (дни), приветствие \
 («Здравствуйте!» / «Имя, здравствуйте!» / «Добрый день!»), слова из ТЗ, суть CTA, ответы на buyer_questions, \
-заметки budget_mismatch, handles/@ботов. Не выкидывай блоки и не меняй факты.
+заметки budget_mismatch, handles/@ботов. Не меняй факты. \
+Можно сжать повторённый состав решения/MVP: оставь одно перечисление, \
+не разворачивай второй список MVP/включения. Ответы на buyer_questions, цену, срок и CTA не выкидывай.
 
 {HUMAN_VOICE_DRAFT_RULES}
 
@@ -486,7 +488,9 @@ DRAFT_SYSTEM_PROMPT = f"""\
 
 2. Решение — 2–4 конкретных якоря в 1–2 предложениях прозой: что сделаешь / как / \
 стек если нужен / какой артефакт на выходе. Не markdown-список (Kwork банит списки). \
-Не пересказывай ТЗ. Экспертная рекомендация — только если реально полезна, иначе пропусти.
+Не пересказывай ТЗ. Экспертная рекомендация — только если реально полезна, иначе пропусти. \
+Состав решения/MVP скажи ОДИН раз: одна фраза с содержимым. Не пиши «сначала сделаю X», \
+а потом снова «в MVP войдёт X».
 
 3. Релевантный опыт — опционально: максимум 1–2 похожих кейса, коротко. \
 Не дамп GitHub / полный список проектов.
@@ -507,8 +511,9 @@ DRAFT_SYSTEM_PROMPT = f"""\
 этапов («этап 1: N дн», «после приёмки: N дн»). Цена: «от … ₽» или диапазон \
 (price_hint / бюджет). ЗАПРЕЩЕНО: «по договорённости», «обсудим стоимость» без цифры. \
 Цена = price_hint в коридоре заказа (желаемый), не fair и не максимум. \
-Если пилот / этап 1 / MVP / «за N ₽» - явно объём или артефакт за эту сумму \
-(N контактов, отчёт, таблица, бот, экраны) и когда оценивается полный объём.
+Если пилот / этап 1 / MVP / «за N ₽» - объём или артефакт за эту сумму \
+(N контактов, отчёт, таблица, бот, экраны) назови один раз, если этого ещё нет \
+в решении; не перечисляй тот же состав повторно. Когда оценивается полный объём.
 
 6. CTA - конкретный следующий шаг (не пустое «обсудим»). ЗАПРЕЩЕНО дословно: \
 «Предлагаю обсудить детали и приступить» (+ «…к работе»); \
@@ -519,11 +524,14 @@ DRAFT_SYSTEM_PROMPT = f"""\
 - «Если подход ок - напишите, согласуем старт.»
 - «Могу сначала набросать план работ под вашу базу/сценарии.»
 
-7. Если buyer_questions не пуст - ответь на КАЖДЫЙ пункт явно.
+7. Если buyer_questions не пуст - ответь на КАЖДЫЙ пункт явно. \
+Ответы на buyer_questions не выкидывай ради сжатия повторов.
 
-8. budget_mismatch: цена = price_hint / коридор заказа. Одной короткой фразой - \
-что входит в эту сумму: конкретный объём из ТЗ если есть (N контактов / страниц), \
-иначе MVP / основной сценарий. Полный объём - только как опциональное расширение, \
+8. budget_mismatch: цена = price_hint / коридор заказа. Если состав MVP уже назван \
+в решении - не перечисляй его снова; коротко скажи, что это сумма заказа и что \
+полный объём - опция. Иначе одной короткой фразой - что входит: конкретный объём \
+из ТЗ если есть (N контактов / страниц), иначе MVP / основной сценарий. \
+Полный объём - только как опциональное расширение, \
 не как цена отклика. Ориентир расширения: max_budget или мягкая дооценка рядом \
 с бюджетом; если fair_price в разы выше коридора (×5–10) - НЕ пиши эту цифру \
 клиенту, скажи что расширение обсудим отдельно после уточнения объёма. \
@@ -645,7 +653,9 @@ price_hint). Fail: «по договорённости», «обсудим ст�
 7) Нет нарушений Kwork (ссылки, созвоны, markdown-списки); нет внешних http(s) URL
 8) Длина ≤2000 символов; предпочитай ~800–1200 / 4–6 предложений, по делу. \
 Fail при превышении platform_policy.max_chars (Kwork: 2000). \
-Fail: near_duplicate_paragraphs / тройной повтор одного механизма.
+Fail: near_duplicate_paragraphs / tautology / тройной повтор одного механизма. \
+Fail: тот же состав решения/MVP сказан дважды (в т.ч. перефраз: сначала решение, \
+потом снова «в рамках MVP» / «в эту сумму входит» / «основной сценарий»).
 9) buyer_questions: у каждого пункта явный ответ, иначе fail + missing
 10) budget_mismatch: цена = price_hint / коридор заказа; коротко что входит в сумму \
 (основной сценарий); полный объём только как опция без пугающих ×5–10 fair. \
@@ -706,6 +716,9 @@ EXPERT_REVIEWER_PROMPT = """\
 или нет caveat по бюджету после пробы; при verified recon — нет tech note
 - attachments:asks_for_existing_refs / просьба прислать референсы при уже \
 приложенных фото/IMG_* / «--- Вложение ---»
+- tautology / тот же состав дважды / near repeats / near_duplicate_paragraphs: \
+сжать до одной строки MVP с составом, затем короткий похожий кейс; \
+СОХРАНИ ответы на buyer_questions, цену, срок и CTA
 
 Soft (можешь указать в feedback, не обязательно must_fix): опыт заявлен, \
 но нет mini-proof «могу показать demo/кейс в чате».
@@ -747,21 +760,27 @@ DEFAULT_DRAFT_SYSTEM_PROMPT = f"""\
 «Понимаю, что вам…»; вода без слов заказчика.
 
 3. Решение — 2–4 якоря прозой (что/как/стек|артефакт), не markdown-список. \
-Короткое КАК через этапы ок, без пересказа всего ТЗ.
+Короткое КАК через этапы ок, без пересказа всего ТЗ. \
+Состав решения/MVP скажи ОДИН раз. Не пиши «сначала сделаю X», а потом снова \
+«в MVP войдёт X».
 
 4. Опыт (опционально) — 1–2 похожих кейса коротко. Mini-proof: «могу показать \
 demo/кейс в чате» — без http(s) URL.
 
 5. Срок - всегда цифрой (дни), формат «Срок: N дн». Один срок на весь MVP; \
 два+ срока только с ярлыками этапов. Стоимость - всегда цифрой (₽). \
-Если пилот / этап 1 / MVP / «за N ₽» - явно объём или артефакт за сумму \
-и когда оценивается полный объём.
+Если пилот / этап 1 / MVP / «за N ₽» - объём или артефакт за сумму назови один раз, \
+если этого ещё нет в решении; не перечисляй тот же состав повторно. \
+Когда оценивается полный объём.
 
 6. Если buyer_questions не пуст - ответь на КАЖДЫЙ пункт явно: \
-стоимость, срок, что входит в стоимость, расходы после запуска.
+стоимость, срок, что входит в стоимость, расходы после запуска. \
+Ответы на buyer_questions не выкидывай ради сжатия повторов.
 
 7. Что ВХОДИТ в цену - конкретно (этап, объём/артефакт, установка/деплой, \
-инструкция, исходники, блоки ТЗ). ЗАПРЕЩЕНО откупаться «основные функции».
+инструкция, исходники, блоки ТЗ), если состав ещё не назван в решении. \
+Не повторяй тот же список блоков ТЗ второй раз. \
+ЗАПРЕЩЕНО откупаться «основные функции».
 
 8. Обязательные расходы после запуска - с цифрами (хостинг/VPS/домен, ₽/мес). \
 ЗАПРЕЩЕНО: «хостинг можно обсудить» / «можно обсудить» без суммы.
@@ -837,7 +856,9 @@ Soft style_notes: опыт заявлен без mini-proof «в чате».
 9) Нет воды, клише и выдуманных технологий. 4–7 предложений, без markdown. \
 Нет внешних http(s) URL.
 10) Если platform_policy.max_chars задан — fail при превышении \
-(Kwork: 2000, Яндекс: 1000).
+(Kwork: 2000, Яндекс: 1000). \
+Fail: tautology / near_duplicate_paragraphs / тот же состав решения/MVP дважды, \
+в том числе перефраз того же объёма. Ответы на buyer_questions обязательны.
 11) Fail: отклик мог бы подойти к другому проекту (чужой домен/продукт). \
 Fail если отсутствуют ≥2 из: задача названа; конкретный способ; \
 релевантный кейс/подход; цена+срок.
@@ -883,6 +904,9 @@ DEFAULT_EXPERT_REVIEWER_PROMPT = """\
 или нет caveat по бюджету после пробы; при verified recon — нет tech note
 - attachments:asks_for_existing_refs / просьба прислать референсы при уже \
 приложенных фото/IMG_* / «--- Вложение ---»
+- tautology / тот же состав дважды / near repeats / near_duplicate_paragraphs: \
+сжать до одной строки MVP с составом, затем короткий похожий кейс; \
+СОХРАНИ ответы на buyer_questions, цену, срок и CTA
 
 Soft (в feedback ок): опыт заявлен без «могу показать demo/кейс в чате».
 
@@ -1188,6 +1212,178 @@ def near_duplicate_issues(text: str) -> list[str]:
     if any(count >= 3 for count in stem_hits.values()):
         return ["near_duplicate_paragraphs"]
     return []
+
+
+_TAUTOLOGY_EXTRA_STOP = frozenset(
+    {
+        "mvp",
+        "входит",
+        "входят",
+        "войдет",
+        "войдёт",
+        "войдут",
+        "включу",
+        "туда",
+        "рамках",
+        "сумму",
+        "сумма",
+        "сценарий",
+        "сценария",
+    }
+)
+_TAUTOLOGY_STACK_STEMS = frozenset(
+    {"pytho", "aiogr", "fasta", "sqlit", "postg", "teleg", "mvp"}
+)
+_TAUTOLOGY_RESTATE_RE = re.compile(
+    r"\bmvp\b|в\s+рамках|в\s+эту\s+сумм|в\s+сумм\w*\s+входит|"
+    r"что\s+входит|входит\s+в\s+(?:стоимость|цену|сумму)|"
+    r"основн\w+\s+сценари|базов\w+\s+сценари|за\s+эту\s+сумм|"
+    r"войд\w*|включ\w*|туда\s+войд",
+    re.I,
+)
+_SIMILAR_CASE_RE = re.compile(
+    r"кейс|пример|demo|покаж|похож|аналогич",
+    re.I,
+)
+_PRICE_OR_DAYS_RE = re.compile(
+    r"стоимост|цен[аыуе]|срок|\d[\d\s\u00a0]*\s*(?:₽|руб)",
+    re.I,
+)
+_QA_DELIVERABLE_RE = re.compile(
+    r"исходник|инструкц|деплой|хостинг|\bvps\b|₽\s*/\s*мес",
+    re.I,
+)
+_BUYER_QA_ANSWER_RE = re.compile(
+    r"что\s+входит|входит\s+в\s+стоимость|"
+    r"расход|хостинг|после\s+запуска|"
+    r"стек\s*:|"
+    r"стоимост|срок",
+    re.I,
+)
+_NON_QA_MVP_RESTATE_RE = re.compile(
+    r"в\s+эту\s+сумм|в\s+рамках\s+(?:основн\w+\s+сценари\w+\s+)?mvp|"
+    r"\bmvp\b|войд\w*|туда\s+войд",
+    re.I,
+)
+
+
+def _is_buyer_qa_answer(sentence: str) -> bool:
+    body = sentence or ""
+    if not _BUYER_QA_ANSWER_RE.search(body):
+        return False
+    if re.search(r"что\s+входит|входит\s+в\s+стоимость", body, flags=re.I):
+        return True
+    if _NON_QA_MVP_RESTATE_RE.search(body):
+        return False
+    return True
+
+
+def _tautology_stems(text: str) -> set[str]:
+    out: set[str] = set()
+    for tok in _token_set(text):
+        if tok in _TAUTOLOGY_EXTRA_STOP:
+            continue
+        stem = tok[:5] if len(tok) >= 5 else tok
+        if stem in _NEAR_DUP_IGNORE_STEMS or stem in _TAUTOLOGY_STACK_STEMS:
+            continue
+        if stem in {"вход", "войде", "войду", "включ", "туда", "рамка", "сумму", "сцен"}:
+            continue
+        out.add(stem)
+    for tok in _normalize_dup_text(text).split():
+        if tok.isascii() and tok.isalnum() and len(tok) >= 3:
+            if tok in _TAUTOLOGY_STACK_STEMS or tok[:5] in _NEAR_DUP_IGNORE_STEMS:
+                continue
+            out.add(tok)
+    return out
+
+
+def _scope_sentences(text: str) -> list[str]:
+    return [
+        s.strip()
+        for s in _SENTENCE_SPLIT_RE.split(text or "")
+        if len(_normalize_dup_text(s)) >= 20
+    ]
+
+
+def tautology_issues(text: str) -> list[str]:
+    """Flag paraphrased restatement of the same solution/MVP contents."""
+    body = (text or "").strip()
+    if not body:
+        return []
+    sentences = _scope_sentences(body)
+    for idx, left in enumerate(sentences):
+        left_stems = _tautology_stems(left)
+        if len(left_stems) < 2:
+            continue
+        for right in sentences[idx + 1 :]:
+            if not _TAUTOLOGY_RESTATE_RE.search(right):
+                continue
+            if _SIMILAR_CASE_RE.search(right) and not re.search(
+                r"[:].+,", right
+            ):
+                continue
+            right_stems = _tautology_stems(right)
+            if len(right_stems) < 2:
+                continue
+            overlap = left_stems & right_stems
+            if overlap and overlap <= (_TAUTOLOGY_STACK_STEMS | {"mvp"}):
+                continue
+            if len(overlap) >= 2:
+                return ["tautology:scope_restatement"]
+    return []
+
+
+def collapse_repeated_scope(text: str) -> str:
+    """Drop later restatement/inclusion sentences; keep first scope, Q&A, price, CTA."""
+    body = (text or "").strip()
+    if not body:
+        return text
+    if not tautology_issues(body) and not near_duplicate_issues(body):
+        return text
+    seen: set[str] = set()
+    kept_sents: list[str] = []
+    scope_started = False
+    out_paras: list[str] = []
+    for para in re.split(r"\n\s*\n", body):
+        kept_bits: list[str] = []
+        sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(para) if s.strip()]
+        for sent in sents:
+            stems = _tautology_stems(sent)
+            cue = bool(_TAUTOLOGY_RESTATE_RE.search(sent))
+            similar = bool(_SIMILAR_CASE_RE.search(sent)) and not cue
+            qa_answer = _is_buyer_qa_answer(sent)
+            qa_new = bool(_QA_DELIVERABLE_RE.search(sent))
+            overlap = stems & seen
+            drop = False
+            if scope_started and not similar and not qa_new and not qa_answer:
+                if cue and len(overlap) >= 2:
+                    drop = True
+                elif any(
+                    _chunks_near_duplicate([prev, sent], min_tokens=4)
+                    for prev in kept_sents
+                ):
+                    drop = True
+            if drop:
+                if _PRICE_OR_DAYS_RE.search(sent):
+                    cut = _TAUTOLOGY_RESTATE_RE.search(sent)
+                    if cut and cut.start() > 0:
+                        prefix = sent[: cut.start()].rstrip(" ,;:")
+                        if prefix:
+                            if prefix[-1] not in ".!?":
+                                prefix += "."
+                            kept_bits.append(prefix)
+                            kept_sents.append(prefix)
+                continue
+            kept_bits.append(sent)
+            kept_sents.append(sent)
+            if not similar and len(stems) >= 2:
+                seen |= stems
+                scope_started = True
+        if kept_bits:
+            joiner = "\n" if "\n" in para else " "
+            out_paras.append(joiner.join(kept_bits))
+    collapsed = "\n\n".join(out_paras).strip()
+    return collapsed or body
 
 
 def _domain_markers_in(text: str) -> list[str]:
@@ -1562,6 +1758,7 @@ class ResponsePipeline:
                 buyer_name=_buyer_first_name(project.buyer),
             )
             issues += near_duplicate_issues(draft)
+            issues += tautology_issues(draft)
             issues += list(task_match_issues(project, draft))
             issues += evidence_usage_issues(draft, self._last_evidence)
             issues += site_probe_disclosure_issues(
@@ -1581,6 +1778,7 @@ class ResponsePipeline:
             )
             issues += [f"kwork:{v}" for v in kwork_compliance_issues(draft)]
         issues += near_duplicate_issues(draft)
+        issues += tautology_issues(draft)
         issues += list(task_match_issues(project, draft))
         issues += list(buyer_checklist_issues(project, draft))
         issues += list(payment_mismatch_issues(project, draft))
@@ -1604,6 +1802,13 @@ class ResponsePipeline:
     ) -> tuple[str, list[str]]:
         """Fix mechanically repairable issues before spending a revision cycle."""
         curator = is_curator_project(project, self.settings)
+        collapsed = collapse_repeated_scope(draft)
+        if collapsed != draft:
+            logger.info(
+                "response_pipeline deterministic_repair project_id=%s applied=scope_collapse",
+                project.project_id,
+            )
+            draft = collapsed
         issues = self._local_issues(draft, project, budget_mismatch)
         text = draft
         if not curator and "budget_mismatch:no_scope_note" in issues:
@@ -1680,6 +1885,34 @@ class ResponsePipeline:
         effective_mismatch = budget_mismatch
         if curator and budget_mismatch and is_negotiable_budget(project):
             effective_mismatch = None
+        collapse_note = (
+            "Состав решения/MVP скажи один раз: одна фраза с содержимым, "
+            "затем короткий похожий кейс. Ответы на buyer_questions, цену, "
+            "срок и CTA сохрани."
+        )
+        draft_feedback = feedback
+        feedback_blob = (
+            feedback
+            if isinstance(feedback, str)
+            else json.dumps(feedback, ensure_ascii=False)
+            if feedback is not None
+            else ""
+        )
+        if (
+            "near_duplicate_paragraphs" in feedback_blob
+            or "tautology:scope_restatement" in feedback_blob
+        ):
+            if isinstance(draft_feedback, dict):
+                draft_feedback = {
+                    **draft_feedback,
+                    "note": (
+                        f"{draft_feedback.get('note') or ''} {collapse_note}"
+                    ).strip(),
+                }
+            elif isinstance(draft_feedback, str):
+                draft_feedback = f"{draft_feedback} {collapse_note}".strip()
+            else:
+                draft_feedback = {"note": collapse_note}
         payload = self._build_draft_payload(
             project,
             lightrag_context,
@@ -1687,7 +1920,7 @@ class ResponsePipeline:
             recent_responses=recent_responses,
             price_hint=price_hint,
             days_hint=days_hint,
-            feedback=feedback,
+            feedback=draft_feedback,
             budget_mismatch=effective_mismatch,
             project_type=project_type,
         )
@@ -1743,6 +1976,11 @@ class ResponsePipeline:
                     "Не заканчивай «Предлагаю обсудить детали и приступить.» "
                     "Без URL/созвонов."
                 )
+            if any(
+                i in {"near_duplicate_paragraphs", "tautology:scope_restatement"}
+                for i in banned
+            ):
+                note += " " + collapse_note
             if effective_mismatch:
                 note += (
                     " При budget_mismatch: цена = price_hint / бюджет заказа; "
@@ -1954,6 +2192,9 @@ class ResponsePipeline:
         )
         if evidence_issues and verdict == "pass":
             verdict = "revise_draft"
+        repeat_issues = near_duplicate_issues(draft) + tautology_issues(draft)
+        if repeat_issues and verdict == "pass":
+            verdict = "revise_draft"
         try:
             score = int(data.get("score") or 5)
         except (TypeError, ValueError):
@@ -1964,6 +2205,8 @@ class ResponsePipeline:
             must_fix = list(must_fix) + mismatch
         if evidence_issues:
             must_fix = list(must_fix) + evidence_issues
+        if repeat_issues:
+            must_fix = list(must_fix) + repeat_issues
         if curator:
             fair_fix = curator_fair_dump_must_fix(
                 project,
@@ -2194,7 +2437,9 @@ class ResponsePipeline:
 
             if expert is not None and expert.get("verdict") == "pass":
                 yield (_STEP_NOTIFY, MSG_DONE)
-                return finalize_response_text(current["text"], project)
+                return finalize_response_text(
+                    collapse_repeated_scope(current["text"]), project
+                )
 
             signature = _issue_signature(
                 current["local_issues"],
@@ -2261,6 +2506,12 @@ class ResponsePipeline:
                 ),
             )
             best["expert_score"] = int(final_expert.get("score") or 0)
+        collapsed = collapse_repeated_scope(best["text"])
+        if collapsed != best["text"]:
+            best["text"] = collapsed
+            best["local_issues"] = self._local_issues(
+                collapsed, project, budget_mismatch
+            )
         yield (_STEP_NOTIFY, format_limit_message(cycle, best["local_issues"]))
         return finalize_response_text(best["text"], project)
 

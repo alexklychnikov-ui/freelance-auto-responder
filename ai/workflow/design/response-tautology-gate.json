@@ -1,0 +1,49 @@
+{
+  "version": "1.0.0",
+  "status": "design",
+  "feature": "response-tautology-gate",
+  "c4": {
+    "context": "ResponsePipeline last reviewer must reject replies that restate the same scope twice",
+    "containers": [
+      "ResponsePipeline",
+      "ExpertReviewer LLM",
+      "LogicCritic LLM"
+    ],
+    "components": [
+      "near_duplicate_issues (existing exact/near overlap)",
+      "tautology_issues (new paraphrase / MVP restatement detector)",
+      "_local_issues",
+      "_expert_review force-fail",
+      "draft/retry/revise notes"
+    ]
+  },
+  "dfd": {
+    "inputs": ["draft text", "buyer_questions", "budget_mismatch"],
+    "process": "detect same-scope restatement across paragraphs/sentences",
+    "outputs": ["local issue tautology:scope_restatement and/or near_duplicate_paragraphs", "expert verdict revise_draft with must_fix"]
+  },
+  "sequence": [
+    "DraftWriter writes solution once",
+    "humanize keeps facts, buyer_questions, price, days",
+    "local repair may add budget note only if mismatch note missing",
+    "_local_issues runs near_duplicate_issues + tautology_issues",
+    "LogicCritic fail if local_issues nonempty",
+    "ExpertReviewer is last gate: prompt auto-revise on tautology/repeats; _expert_review force revise_draft if tautology/near_duplicate present even if LLM says pass",
+    "revise must keep buyer_questions answers, price, days, CTA"
+  ],
+  "decisions": {
+    "last_reviewer": "ExpertReviewer",
+    "deterministic_gate": true,
+    "issue_ids": ["near_duplicate_paragraphs", "tautology:scope_restatement"],
+    "compact_target": "one MVP line with contents, then short similar-case line, then price/days, then buyer question answers if asked",
+    "buyer_questions": "must remain answered; tautology check must not require deleting answers that add new facts (price, days, post-launch costs, stack)",
+    "budget_note": "keep mismatch note requirement, but note must not restate the same MVP item list already written above",
+    "out_of_scope": ["rewrite historical journal replies"]
+  },
+  "acceptance": [
+    "3279511-like double MVP restatement flags tautology or near_duplicate",
+    "compact one-scope reply with examples and Q&A answers does not flag",
+    "ExpertReviewer cannot pass a tautological draft",
+    "buyer_questions still force logic fail when unanswered"
+  ]
+}

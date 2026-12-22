@@ -11,13 +11,18 @@ from src.analyzer.curator_profile import (
     stage_deliverable_issues,
     timeline_conflict_issues,
 )
-from src.analyzer.curator_prompts import CURATOR_DRAFT_SYSTEM_PROMPT
+from src.analyzer.curator_prompts import (
+    CURATOR_DRAFT_SYSTEM_PROMPT,
+    CURATOR_EXPERT_REVIEWER_PROMPT,
+    CURATOR_LOGIC_CRITIC_PROMPT,
+)
 from src.analyzer.response_pipeline import (
     ResponsePipeline,
     _platform_policy,
     _prompts_for_project,
     near_duplicate_issues,
     soft_banned_issues,
+    tautology_issues,
 )
 from src.analyzer.response_text import (
     ensure_hello_greeting,
@@ -309,6 +314,28 @@ def test_near_duplicate_subscriptions_three_times() -> None:
         "Срок: 5 дн. Стоимость от 20 000 ₽."
     )
     assert "near_duplicate_paragraphs" in near_duplicate_issues(text)
+
+
+def test_curator_prompts_mention_tautology_and_buyer_questions() -> None:
+    for prompt in (
+        CURATOR_DRAFT_SYSTEM_PROMPT,
+        CURATOR_LOGIC_CRITIC_PROMPT,
+        CURATOR_EXPERT_REVIEWER_PROMPT,
+    ):
+        assert "buyer_questions" in prompt
+    assert "ОДИН раз" in CURATOR_DRAFT_SYSTEM_PROMPT
+    assert "tautology" in CURATOR_LOGIC_CRITIC_PROMPT.lower()
+    assert "перефраз ок" not in CURATOR_LOGIC_CRITIC_PROMPT.lower()
+    assert "явным ответом" in CURATOR_LOGIC_CRITIC_PROMPT
+    assert "tautology" in CURATOR_EXPERT_REVIEWER_PROMPT.lower()
+    assert "одной строки MVP" in CURATOR_EXPERT_REVIEWER_PROMPT
+    compact = (
+        "Добрый день!\n"
+        "Сделаю MVP, в который входит воронка, вебинар и handoff менеджеру. "
+        "Аналогичное уже делал, кейсы передам через куратора.\n"
+        "Этап 1: 70 000 ₽, срок: 9 дн."
+    )
+    assert tautology_issues(compact) == []
 
 
 def test_soft_banned_curator_allows_dobry_den() -> None:
