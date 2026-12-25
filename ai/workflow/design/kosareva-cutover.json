@@ -1,0 +1,70 @@
+{
+  "version": "1.0.0",
+  "stage": "design",
+  "status": "closed",
+  "feature": "kosareva_cutover_remove_openai_key",
+  "user_decisions": {
+    "llm_key_env": "ANTHROPIC_API_KEY",
+    "llm_base_env": "API_BASE_URL",
+    "llm_base_value": "https://api.kosareva.cloud/v1",
+    "roles": "local .env claude/gemini/deepseek matrix",
+    "lightrag": "switch to kosareva and remove stolen OpenAI key",
+    "old_openai_key": "remove from app env and LightRAG env; do not send it"
+  },
+  "c4": {
+    "system": "Freelance Auto-Responder",
+    "containers": [
+      "freelance-responder Settings + chat/completions clients",
+      "VPS /opt/freelance-responder/.env",
+      "LightRAG rag container and /opt/LightRAG/.env",
+      "kosareva.cloud OpenAI-compatible gateway"
+    ],
+    "external_removed_from_runtime": [
+      "api.openai.com",
+      "stolen OPENAI_API_KEY sk-proj"
+    ]
+  },
+  "dfd": [
+    "Role model id from Settings.model_for",
+    "Settings resolves base URL from API_BASE_URL, else OPENAI_BASE_URL",
+    "Settings resolves key from ANTHROPIC_API_KEY, else OPENAI_API_KEY",
+    "If API_BASE_URL is set, PROXY_API_KEY and PROXY_BASE_URL are ignored",
+    "Clients POST {base}/chat/completions with Bearer kosareva key",
+    "LightRAG LLM and embeddings POST to the same host with the same key"
+  ],
+  "sequence": [
+    "Deploy code that reads API_BASE_URL and ANTHROPIC_API_KEY",
+    "Write those vars and local role models into local and VPS env",
+    "Delete stolen OPENAI_API_KEY from app env",
+    "Point LightRAG LLM_BINDING_HOST, EMBEDDING_BINDING_HOST and keys to kosareva",
+    "Replace BOT_OPENAI_MODEL o4-mini because kosareva catalog has no o4-mini",
+    "Restart freelance-responder and LightRAG containers",
+    "Smoke kosareva chat from the app settings and confirm logs no longer call api.openai.com"
+  ],
+  "role_models": {
+    "OPENAI_MODEL": "gpt-5.4-mini",
+    "OPENAI_MODEL_DRAFT": "claude-sonnet-5-5",
+    "OPENAI_MODEL_LOGIC": "gemini-3-8-flash",
+    "OPENAI_MODEL_EXPERT": "gpt-5.4",
+    "OPENAI_MODEL_REVISE": "claude-sonnet-5-5",
+    "OPENAI_MODEL_SCORE": "deepseek-v4-1-flash",
+    "OPENAI_MODEL_EVIDENCE": "deepseek-v4-1-flash",
+    "OPENAI_MODEL_ESCALATION": "gpt-5.4-mini",
+    "OPENAI_MODEL_ESTIMATE": "gemini-3-flash",
+    "OPENAI_MODEL_QA": "gemini-3-8-flash"
+  },
+  "verified_gateway_facts": [
+    "ANTHROPIC_API_KEY lists models on kosareva",
+    "claude-sonnet-5-5, gemini-3-8-flash, gemini-3-flash, deepseek-v4-1-flash exist",
+    "dotted gpt-5.4-mini is accepted and answered as gpt-5-4-mini",
+    "deepseek JSON content is filled when response_format=json_object",
+    "gemini JSON works without max_tokens; max_tokens=32 can return empty content because reasoning tokens consume the budget",
+    "text-embedding-3-small returns dim 1536",
+    "o4-mini is absent; gpt-4o-mini exists"
+  ],
+  "non_goals": [
+    "Do not print or commit secrets",
+    "Do not reindex LightRAG unless smoke retrieval fails",
+    "Do not keep dual routing to api.openai.com"
+  ]
+}

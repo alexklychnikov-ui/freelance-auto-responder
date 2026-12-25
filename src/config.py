@@ -23,6 +23,17 @@ OPENAI_MODEL_ROLES = (
 )
 
 
+def _nonempty_str(data: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text:
+            return text
+    return ""
+
+
 class SourceConfig(BaseModel):
     id: str
     platform: str
@@ -44,6 +55,10 @@ class Settings(BaseSettings):
 
     openai_api_key: str
     openai_base_url: str = "https://api.proxyapi.ru/openai/v1"
+    api_base_url: str = ""
+    anthropic_api_key: str = ""
+    proxy_api_key: str = ""
+    proxy_base_url: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_model_draft: str = ""
     openai_model_logic: str = ""
@@ -179,10 +194,27 @@ class Settings(BaseSettings):
     def _env_aliases(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        if not data.get("openai_api_key") and data.get("PROXY_API_KEY"):
-            data["openai_api_key"] = data["PROXY_API_KEY"]
-        if not data.get("openai_base_url") and data.get("PROXY_BASE_URL"):
-            data["openai_base_url"] = str(data["PROXY_BASE_URL"]).strip()
+        api_base = _nonempty_str(data, "api_base_url", "API_BASE_URL")
+        anthropic_key = _nonempty_str(data, "anthropic_api_key", "ANTHROPIC_API_KEY")
+        proxy_key = _nonempty_str(data, "proxy_api_key", "PROXY_API_KEY")
+        proxy_base = _nonempty_str(data, "proxy_base_url", "PROXY_BASE_URL")
+        openai_key = _nonempty_str(data, "openai_api_key", "OPENAI_API_KEY")
+        openai_base = _nonempty_str(data, "openai_base_url", "OPENAI_BASE_URL")
+
+        if anthropic_key:
+            data["openai_api_key"] = anthropic_key
+        elif openai_key:
+            data["openai_api_key"] = openai_key
+        elif proxy_key and not api_base:
+            data["openai_api_key"] = proxy_key
+
+        if api_base:
+            data["openai_base_url"] = api_base
+        elif openai_base:
+            data["openai_base_url"] = openai_base
+        elif proxy_base and not api_base:
+            data["openai_base_url"] = proxy_base
+
         if isinstance(data.get("openai_model"), str):
             data["openai_model"] = data["openai_model"].strip()
         return data

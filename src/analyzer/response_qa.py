@@ -83,7 +83,7 @@ class ResponseQaValidator:
 
     def _get_client(self) -> httpx.Client:
         if self._client is None:
-            self._client = httpx.Client(timeout=60.0)
+            self._client = httpx.Client(timeout=90.0)
         return self._client
 
     def close(self) -> None:

@@ -40,9 +40,11 @@ if [[ -f "$ENV_FILE" ]]; then
   grep -q '^DATABASE_PATH=' "$ENV_FILE" && sed -i 's|^DATABASE_PATH=.*|DATABASE_PATH=/opt/freelance-responder/data/seen_projects.db|' "$ENV_FILE"
   grep -q '^RESPONSE_JOURNAL=' "$ENV_FILE" && sed -i 's|^RESPONSE_JOURNAL=.*|RESPONSE_JOURNAL=/opt/freelance-responder/data/response_journal.xlsx|' "$ENV_FILE"
   grep -q '^RESPONSE_EXAMPLES_DIR=' "$ENV_FILE" && sed -i 's|^RESPONSE_EXAMPLES_DIR=.*|RESPONSE_EXAMPLES_DIR=/opt/freelance-responder/data/examples|' "$ENV_FILE"
-  # EU VPS: direct OpenAI (OPENAI_API_KEY), not ProxyAPI
-  sed -i 's|^OPENAI_BASE_URL=.*|OPENAI_BASE_URL=https://api.openai.com/v1|' "$ENV_FILE" 2>/dev/null || true
-  grep -q '^OPENAI_BASE_URL=' "$ENV_FILE" || echo 'OPENAI_BASE_URL=https://api.openai.com/v1' >> "$ENV_FILE"
+  # LLM gateway: kosareva OpenAI-compatible host, not api.openai.com
+  sed -i 's|^OPENAI_BASE_URL=.*|OPENAI_BASE_URL=https://api.kosareva.cloud/v1|' "$ENV_FILE" 2>/dev/null || true
+  grep -q '^OPENAI_BASE_URL=' "$ENV_FILE" || echo 'OPENAI_BASE_URL=https://api.kosareva.cloud/v1' >> "$ENV_FILE"
+  sed -i 's|^API_BASE_URL=.*|API_BASE_URL=https://api.kosareva.cloud/v1|' "$ENV_FILE" 2>/dev/null || true
+  grep -q '^API_BASE_URL=' "$ENV_FILE" || echo 'API_BASE_URL=https://api.kosareva.cloud/v1' >> "$ENV_FILE"
 fi
 
 echo "[4/6] systemd unit"

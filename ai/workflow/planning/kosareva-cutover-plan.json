@@ -1,0 +1,71 @@
+{
+  "version": "1.0.0",
+  "stage": "planning",
+  "status": "closed",
+  "feature": "kosareva_cutover_remove_openai_key",
+  "based_on_design": "ai/workflow/design/kosareva-cutover.json",
+  "phases": [
+    {
+      "id": "KC-1",
+      "goal": "Settings send every chat/completions call to kosareva key and API_BASE_URL",
+      "actions": [
+        "Map API_BASE_URL onto openai_base_url and ANTHROPIC_API_KEY onto openai_api_key",
+        "When API_BASE_URL is set, do not fall back to PROXY_* or a leftover OPENAI_API_KEY",
+        "Keep OPENAI_API_KEY required only when ANTHROPIC_API_KEY is empty, so existing tests still load",
+        "Raise scorer, estimator and QA HTTP timeout from 60s to 90s",
+        "Stop deploy/install.sh and deploy/vps_prepare_env.sh from forcing api.openai.com",
+        "Update .env.example to API_BASE_URL and ANTHROPIC_API_KEY without real secrets"
+      ],
+      "checks": [
+        "Unit test: API_BASE_URL + ANTHROPIC_API_KEY win over OPENAI_* and PROXY_*",
+        "pytest tests/test_settings.py and existing pipeline tests pass"
+      ],
+      "rollback": "Revert Settings alias and redeploy previous commit"
+    },
+    {
+      "id": "KC-2",
+      "goal": "Runtime env uses local role models and no stolen OpenAI key",
+      "actions": [
+        "Local .env: keep ANTHROPIC_API_KEY and API_BASE_URL, set OPENAI_BASE_URL to the same kosareva URL, remove OPENAI_API_KEY",
+        "VPS /opt/freelance-responder/.env: same key/base, copy local role model ids, remove OPENAI_API_KEY",
+        "Do not print secret values in logs or command output"
+      ],
+      "checks": [
+        "Settings loaded on VPS report kosareva host and key length only",
+        "grep of app .env finds no sk-proj OpenAI key"
+      ],
+      "rollback": "Restore env backup taken before edit"
+    },
+    {
+      "id": "KC-3",
+      "goal": "LightRAG no longer calls api.openai.com with the stolen key",
+      "actions": [
+        "Backup /opt/LightRAG/.env",
+        "Set LLM_BINDING_HOST and EMBEDDING_BINDING_HOST to https://api.kosareva.cloud/v1",
+        "Set LLM_BINDING_API_KEY, EMBEDDING_BINDING_API_KEY and OPENAI_API_KEY to the kosareva key",
+        "Set BOT_OPENAI_MODEL to gpt-4o-mini because o4-mini is absent on kosareva",
+        "Recreate rag and telegram bot containers so process env updates",
+        "Confirm container env host is kosareva and key prefix is not sk-proj"
+      ],
+      "checks": [
+        "LightRAG /query or health responds",
+        "No remaining sk-proj value in LightRAG env files"
+      ],
+      "rollback": "Restore LightRAG .env backup and recreate containers",
+      "contingency": "If embeddings from kosareva disagree with the existing index, stop and report; do not silently reindex"
+    },
+    {
+      "id": "KC-4",
+      "goal": "App smoke on VPS",
+      "actions": [
+        "Restart freelance-responder",
+        "One kosareva chat through Settings",
+        "Confirm daemon log after restart has no api.openai.com"
+      ],
+      "checks": [
+        "systemctl is-active",
+        "smoke status 200"
+      ]
+    }
+  ]
+}
