@@ -293,3 +293,58 @@ def test_checklist_header_napishite_and_otvetyte() -> None:
         items = extract_buyer_questions(project)
         assert len(items) == 3, verb
         assert "срок" in items[0].lower(), verb
+
+
+def _ocr_spam_attachment_project() -> ProjectFull:
+    spam = "\n".join(["3.17"] * 12)
+    desc = (
+        "Нужен дизайн баннеров по референсам.\n\n"
+        f"--- Вложение: IMG_45890.jpg ---\n{spam}\n\n"
+        "--- Вложение: photo_2.jpg ---\n[референс-фото]\n"
+    )
+    return ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="3277893",
+        url="https://kwork.ru/projects/3277893/view",
+        title="Дизайн баннеров",
+        full_description=desc,
+    )
+
+
+def test_ocr_decimal_spam_not_buyer_questions() -> None:
+    items = extract_buyer_questions(_ocr_spam_attachment_project())
+    assert items == []
+    assert not any(i.strip() == "17" for i in items)
+
+
+def test_real_numbered_checklist_still_works_with_attachments() -> None:
+    desc = (
+        "Доработать бота.\n"
+        "При отклике укажите:\n"
+        "1. Стоимость.\n"
+        "2. Срок.\n"
+        "3. На чем будете разрабатывать.\n\n"
+        "--- Вложение: IMG_1.jpg ---\n3.17\n3.17\n3.17\n"
+    )
+    project = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="chk-att",
+        url="https://kwork.ru/projects/chk-att/view",
+        title="Бот",
+        full_description=desc,
+    )
+    items = extract_buyer_questions(project)
+    assert len(items) == 3
+    assert "Стоимость" in items[0]
+    assert "Срок" in items[1]
+
+
+def test_tz_facts_mentions_attached_photos_when_img_present() -> None:
+    facts = extract_tz_facts(_ocr_spam_attachment_project())
+    blob = " ".join(facts)
+    assert "фото-референс" in blob.lower() or "прикреплены фото" in blob.lower()
+    assert "не просить" in blob.lower()
+    assert "17; 17" not in blob
+    assert not any("явно указать: 17" in f for f in facts)

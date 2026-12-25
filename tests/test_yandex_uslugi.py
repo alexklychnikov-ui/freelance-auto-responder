@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -10,17 +13,22 @@ from src.adapters.yandex_uslugi import (
     YandexUslugiAdapter,
     _is_executor_cab_missing,
     _is_login_url,
+    build_orders_api_url,
     is_yandex_executor_cab_chrome,
+    merge_order_cards_unique,
     parse_listing_from_html,
     parse_order_from_html,
+    parse_orders_api_payload,
     parse_submitted_offer_from_text,
     sanitize_yandex_order_description,
+    spa_orders_fetch_headers,
 )
 from src.config import Settings
 
 FIXTURES = Path(__file__).parent / "fixtures"
 UUID1 = "11111111-2222-3333-4444-555555555555"
 UUID2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+UUID_FRESH = "a5ec3f5d-6c83-4fc6-9034-56902af9a0ab"
 
 
 def test_is_login_url_passport() -> None:
@@ -153,3 +161,101 @@ def test_parse_submitted_offer_missing_block() -> None:
     snap = parse_submitted_offer_from_text("Нужен бот без секции отклика")
     assert not snap.ok
     assert snap.error == "block_missing"
+
+
+def test_parse_orders_api_payload_fixture() -> None:
+    payload = json.loads(
+        (FIXTURES / "yandex_orders_api.json").read_text(encoding="utf-8")
+    )
+    cards, pages, total = parse_orders_api_payload(payload)
+    assert pages == 32
+    assert total == 315
+    assert [c["project_id"] for c in cards] == [UUID_FRESH, UUID1]
+    by_id = {c["project_id"]: c for c in cards}
+    assert "чат-виджет" in by_id[UUID_FRESH]["title"]
+    assert by_id[UUID_FRESH]["responses_count"] == 2
+    assert by_id[UUID1]["responses_count"] == 0
+    pub = by_id[UUID_FRESH]["published_at"]
+    assert isinstance(pub, datetime)
+    assert pub == datetime.fromtimestamp(1765100400, tz=timezone.utc)
+    assert by_id[UUID_FRESH]["url"].endswith(f"/order/{UUID_FRESH}")
+
+
+def test_build_orders_api_url_drops_region_and_sets_p() -> None:
+    captured = (
+        "https://uslugi.yandex.ru/api/orders?"
+        "completely_moderated=1&region=63&rubric=4479&rubric=4772"
+        "&type=new&with_suggested_to_me=false&p=0"
+    )
+    url = build_orders_api_url(
+        captured_url=captured, page=1, drop_region=True
+    )
+    q = parse_qs(urlparse(url).query)
+    assert "region" not in q
+    assert q["p"] == ["1"]
+    assert q["type"] == ["new"]
+    assert q["rubric"] == ["4479", "4772"]
+    assert q["completely_moderated"] == ["1"]
+
+    kept = build_orders_api_url(
+        captured_url=captured, page=0, drop_region=False
+    )
+    assert parse_qs(urlparse(kept).query)["region"] == ["63"]
+
+
+def test_build_orders_api_url_from_listing_defaults() -> None:
+    listing = (
+        "https://uslugi.yandex.ru/cab/orders?"
+        "completely_moderated=1&rubric=4479&type=new"
+    )
+    url = build_orders_api_url(listing_url=listing, page=2, drop_region=True)
+    parsed = urlparse(url)
+    assert parsed.path == "/api/orders"
+    q = parse_qs(parsed.query)
+    assert q["p"] == ["2"]
+    assert q["rubric"] == ["4479"]
+    assert q["with_suggested_to_me"] == ["false"]
+    assert "region" not in q
+
+
+def test_merge_order_cards_unique_stable() -> None:
+    p0 = [
+        {"project_id": UUID_FRESH, "title": "fresh"},
+        {"project_id": UUID1, "title": "one"},
+    ]
+    p1 = [
+        {"project_id": UUID1, "title": "dup"},
+        {"project_id": UUID2, "title": "two"},
+    ]
+    merged = merge_order_cards_unique([p0, p1])
+    assert [c["project_id"] for c in merged] == [UUID_FRESH, UUID1, UUID2]
+    assert merged[1]["title"] == "one"
+
+
+def test_spa_orders_fetch_headers_filters() -> None:
+    hdrs = spa_orders_fetch_headers(
+        {
+            "Accept": "application/json",
+            "x-csrf-token": "tok",
+            "x-app-version": "1.2.3",
+            "cookie": "secret",
+            "x-expected-puid": "42",
+            "x-requested-with": "XMLHttpRequest",
+        }
+    )
+    assert "cookie" not in hdrs
+    assert hdrs["x-csrf-token"] == "tok"
+    assert hdrs["accept"] == "application/json"
+    assert hdrs["x-expected-puid"] == "42"
+
+
+def test_settings_yandex_listing_pages_defaults() -> None:
+    settings = Settings(
+        openai_api_key="k",
+        telegram_bot_token="t",
+        telegram_chat_id="1",
+        response_journal="j.xlsx",
+        _env_file=None,
+    )
+    assert settings.yandex_listing_pages == 5
+    assert settings.yandex_drop_region is True

@@ -77,6 +77,26 @@ def test_3252339_description_candidates() -> None:
     assert isinstance(torgi_rossii, ResourceCandidate)
 
 
+def test_zakupki_gov_alias_and_data_source_role() -> None:
+    """«парсер с сайта Zakupki.gov» → zakupki.gov.ru + data_source."""
+    project = ProjectFull(
+        platform="yandex_uslugi",
+        source_key="yandex_manual",
+        project_id="abf0e2bd",
+        url="https://uslugi.yandex.ru/order/abf0e2bd",
+        title="Разработать парсер",
+        full_description="Необходимо разработать парсер с сайта Zakupki.gov",
+    )
+    cands = discover(project, max_urls=3)
+    urls = [c for c in cands if c.kind == "url"]
+    assert len(urls) == 1
+    assert urls[0].input_ref == "https://zakupki.gov.ru/"
+    assert urls[0].role == "data_source"
+    # Raw host without alias map still normalizes via _normalize_url
+    found = extract_url_candidates("смотри https://Zakupki.gov/", max_urls=1)
+    assert found[0].input_ref == "https://zakupki.gov.ru/"
+
+
 def test_skip_kwork_project_url() -> None:
     desc = (
         "Ссылка на заказ https://kwork.ru/projects/3252339/view и источник "

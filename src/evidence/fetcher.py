@@ -325,6 +325,32 @@ def fetch_url(
             http_client.close()
 
 
+_BROWSER_MIN_BODY_CHARS = 80
+_BROWSER_POLL_INTERVAL_MS = 250
+
+
+def _wait_for_usable_body_text(page, *, budget_ms: int) -> None:
+    """Poll document.body.innerText until usable length or budget exhausted."""
+    if budget_ms <= 0:
+        return
+    elapsed = 0
+    while elapsed < budget_ms:
+        try:
+            length = page.evaluate(
+                "() => (document.body && document.body.innerText || '')"
+                ".trim().length"
+            )
+        except Exception:
+            length = 0
+        if isinstance(length, (int, float)) and int(length) >= _BROWSER_MIN_BODY_CHARS:
+            return
+        step = min(_BROWSER_POLL_INTERVAL_MS, budget_ms - elapsed)
+        if step <= 0:
+            return
+        page.wait_for_timeout(step)
+        elapsed += step
+
+
 def fetch_with_browser(
     url: str,
     *,
@@ -364,7 +390,8 @@ def fetch_with_browser(
         page.route("**/*", _ssrf_route_guard)
         timeout_ms = max(1000, int(timeout * 1000))
         page.goto(check.url, wait_until="domcontentloaded", timeout=timeout_ms)
-        page.wait_for_timeout(min(1500, timeout_ms))
+        # SPA shells often need more than a fixed 1.5s; poll for usable body text.
+        _wait_for_usable_body_text(page, budget_ms=min(timeout_ms, 12_000))
 
         if blocked_codes:
             return SourceContent(

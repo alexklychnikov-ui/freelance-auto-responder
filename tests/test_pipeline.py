@@ -727,6 +727,72 @@ async def test_journal_confirm_writes_excel(
     assert wb.active.max_row >= 2
 
 
+def test_fetch_submitted_offer_text_navigates_home_before_login_check(
+    settings: Settings, project_full: ProjectFull, score: GptScoreResult
+) -> None:
+    from src.adapters.kwork import OfferFormSnapshot
+    from src.adapters.kwork_auth import KWORK_HOME_URL, KWORK_LOGIN_URL
+
+    class BlankBrowser:
+        def __init__(self) -> None:
+            self.current_url = "about:blank"
+            self.session_alive = True
+            self.events: list[tuple[str, str]] = []
+
+        def navigate(self, url: str) -> None:
+            self.current_url = url
+            self.events.append(("navigate", url))
+
+        def evaluate(self, js: str):
+            self.events.append(("evaluate", self.current_url))
+            if "location.pathname.startsWith" in js or "Вход" in js:
+                if self.current_url in ("", "about:blank") or "kwork.ru" not in self.current_url:
+                    return False
+                return self.session_alive
+            return None
+
+        def snapshot(self) -> str:
+            return ""
+
+        def click(self, _sel: str) -> None:
+            pass
+
+        def fill(self, _sel: str, _text: str) -> None:
+            pass
+
+        def screenshot(self) -> bytes:
+            return b""
+
+    settings.kwork_login = "user@test.ru"
+    settings.kwork_password = "secret"
+    orch, _ = _make_orchestrator(
+        settings, previews=[], project_full=project_full, score=score
+    )
+    browser = BlankBrowser()
+    snap = OfferFormSnapshot(description="platform text", ok=True)
+
+    with (
+        patch(
+            "src.pipeline.orchestrator.get_browser_client",
+            return_value=browser,
+        ),
+        patch("src.pipeline.orchestrator.close_browser_client"),
+        patch(
+            "src.pipeline.orchestrator.read_submitted_offer_text",
+            return_value=snap,
+        ) as read_mock,
+    ):
+        result = orch._fetch_submitted_offer_text("3279745")
+
+    assert result is snap
+    read_mock.assert_called_once()
+    assert browser.events[0] == ("navigate", KWORK_HOME_URL)
+    first_eval = next(i for i, ev in enumerate(browser.events) if ev[0] == "evaluate")
+    first_nav = next(i for i, ev in enumerate(browser.events) if ev[0] == "navigate")
+    assert first_nav < first_eval
+    assert ("navigate", KWORK_LOGIN_URL) not in browser.events
+
+
 @pytest.mark.asyncio
 async def test_journal_confirm_uses_kwork_platform_text(
     settings: Settings, project_full: ProjectFull, score: GptScoreResult

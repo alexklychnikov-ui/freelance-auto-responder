@@ -9,6 +9,12 @@ from typing import Any
 
 import httpx
 
+from src.analyzer.design_mp_profile import (
+    DESIGN_SCORING_SYSTEM_PROMPT,
+    createimage_scoring_context,
+    design_mp_hard_reject,
+    is_design_mp_project,
+)
 from src.analyzer.openai_compat import post_chat
 from src.config import Settings
 from src.models import GptScoreResult, ProjectFull
@@ -309,20 +315,54 @@ class GptScorer:
             if min_fit_score is not None
             else self.settings.min_gpt_score
         )
-        user_payload = {
-            "task": (
+        design_mp = is_design_mp_project(project)
+        if design_mp and design_mp_hard_reject(_project_text(project)):
+            return GptScoreResult(
+                score=2,
+                fit=False,
+                reason=(
+                    "Заказ вне AI-растра маркетплейса/соцкреатива "
+                    "(логотип/фирстиль/Figma-only/UI) — skip без GPT."
+                ),
+                matched_skills=[],
+                risks=["Профиль CreateImage не закрывает лого/Figma-only/UI UX app"],
+                suggested_project_type="Другое",
+                competition_level="medium",
+                recommendation="пропустить",
+            )
+
+        scoring_context = lightrag_context or ""
+        if design_mp:
+            cases = createimage_scoring_context()
+            if cases not in scoring_context:
+                scoring_context = (
+                    f"{scoring_context}\n\n{cases}".strip()
+                    if scoring_context.strip()
+                    else cases
+                )
+            system_prompt = DESIGN_SCORING_SYSTEM_PROMPT
+            task = (
+                "Оцени FIT заказа под AI-растр маркетплейса/соцкреатива "
+                "(CreateImage кейсы в scoring_context). Риски — по сути ЭТОГО заказа."
+            )
+        else:
+            system_prompt = self._system_prompt
+            task = (
                 "Сопоставь требования заказа (заголовок, описание, теги, бюджет) со стеком "
                 "из github_stack (репозитории alexklychnikov-ui). lightrag_context — кейсы по этому ТЗ. "
                 "Риски — только по сути ЭТОГО заказа."
-            ),
+            )
+
+        user_payload = {
+            "task": task,
             "project": project.model_dump(mode="json"),
-            "scoring_context": lightrag_context,
+            "scoring_context": scoring_context,
             "response_examples": examples,
         }
         body = {
             "model": self.settings.model_for("score"),
             "messages": [
-                {"role": "system", "content": self._system_prompt},
+                {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
                     "content": json.dumps(user_payload, ensure_ascii=False),

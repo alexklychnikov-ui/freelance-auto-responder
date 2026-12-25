@@ -1,6 +1,60 @@
 from __future__ import annotations
 
-from src.adapters.kwork import _stages_dom_ok
+from src.adapters import kwork as kwork_mod
+from src.adapters.kwork import _stages_dom_ok, _wait_offer_form_ready
+
+
+class _RecordingBrowser:
+    def __init__(self, ready_after: int) -> None:
+        self.ready_after = ready_after
+        self.evaluate_calls = 0
+        self.waited_ms = 0
+        self.wait_calls: list[int] = []
+
+    def wait_ms(self, ms: int) -> None:
+        self.wait_calls.append(ms)
+        self.waited_ms += ms
+
+
+def test_wait_offer_form_ready_exits_early(monkeypatch) -> None:
+    browser = _RecordingBrowser(ready_after=3)
+
+    def fake_ready(b: _RecordingBrowser) -> bool:
+        b.evaluate_calls += 1
+        return b.evaluate_calls >= b.ready_after
+
+    monkeypatch.setattr(kwork_mod, "_offer_form_looks_ready", fake_ready)
+    assert _wait_offer_form_ready(browser, timeout_ms=3000, interval_ms=250) is True
+    assert browser.evaluate_calls == 3
+    assert browser.waited_ms == 500
+    assert browser.waited_ms < 6000
+
+
+def test_wait_offer_form_ready_timeout_continues_style(monkeypatch) -> None:
+    browser = _RecordingBrowser(ready_after=99)
+
+    def never_ready(b: _RecordingBrowser) -> bool:
+        b.evaluate_calls += 1
+        return False
+
+    monkeypatch.setattr(kwork_mod, "_offer_form_looks_ready", never_ready)
+    assert _wait_offer_form_ready(browser, timeout_ms=3000, interval_ms=250) is False
+    assert browser.waited_ms == 3000
+    assert browser.waited_ms < 6000
+    assert browser.evaluate_calls == 13  # initial + after each of 12 waits
+
+
+def test_wait_offer_form_ready_immediate(monkeypatch) -> None:
+    browser = _RecordingBrowser(ready_after=1)
+
+    def ready_now(b: _RecordingBrowser) -> bool:
+        b.evaluate_calls += 1
+        return True
+
+    monkeypatch.setattr(kwork_mod, "_offer_form_looks_ready", ready_now)
+    assert _wait_offer_form_ready(browser, timeout_ms=3000, interval_ms=250) is True
+    assert browser.waited_ms == 0
+    assert browser.evaluate_calls == 1
 
 
 def test_stages_dom_ok_accepts_matching_rows() -> None:

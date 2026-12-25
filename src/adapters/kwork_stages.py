@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from src.adapters.kwork_pricing import round_rub_100
 from src.analyzer.project_brief import build_project_brief
 from src.models import ProjectFull
 
@@ -14,8 +15,28 @@ def _split_amounts(total: int, names: list[str], shares: list[float]) -> list[tu
     if len(names) != len(shares):
         raise ValueError("names/shares length mismatch")
     total = max(sum(MIN_STAGE_RUB for _ in names), int(total))
-    amounts = [max(MIN_STAGE_RUB, int(total * share)) for share in shares]
-    amounts[-1] += total - sum(amounts)
+    amounts: list[int] = []
+    for share in shares[:-1]:
+        amounts.append(max(MIN_STAGE_RUB, round_rub_100(int(total * share))))
+    last = total - sum(amounts)
+    if last < MIN_STAGE_RUB:
+        # Steal from earlier stages (keep 100-step) so last meets floor.
+        need = MIN_STAGE_RUB - last
+        for i in range(len(amounts) - 1, -1, -1):
+            can = max(0, amounts[i] - MIN_STAGE_RUB)
+            take = min(can, need)
+            take = (take // 100) * 100
+            if take <= 0 and can >= need:
+                take = need  # total may not be multiple of 100
+            if take <= 0:
+                continue
+            amounts[i] -= take
+            last += take
+            need = MIN_STAGE_RUB - last
+            if need <= 0:
+                break
+        last = total - sum(amounts)
+    amounts.append(last)
     return [(name[:70], amount) for name, amount in zip(names, amounts)]
 
 

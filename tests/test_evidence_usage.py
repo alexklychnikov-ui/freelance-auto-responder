@@ -13,8 +13,10 @@ from src.evidence.models import (
 from src.evidence.discovery import reference_bot_usage_issues
 from src.evidence.usage import (
     EvidenceUsageValidator,
+    compact_site_probe,
     compact_verified_evidence,
     evidence_usage_issues,
+    site_probe_disclosure_issues,
 )
 from src.models import ProjectFull
 
@@ -320,6 +322,79 @@ def test_short_numeric_anchors_do_not_satisfy_usage_gate() -> None:
 
     good = "В sitemap 8 URL и 3 страниц товаров — обойду по sitemap."
     assert evidence_usage_issues(good, bundle) == []
+
+
+def _failed_zakupki_bundle() -> EvidenceBundle:
+    return EvidenceBundle(
+        status="failed",
+        required=True,
+        project_hash="zak",
+        sources=[
+            EvidenceSource(
+                id="src-zak",
+                kind="url",
+                role="data_source",
+                input_ref="https://zakupki.gov.ru/",
+                status="unavailable",
+                error_code="dns_failure",
+            )
+        ],
+        facts=[],
+        warnings=["fetch failed"],
+    )
+
+
+_ZAKUPKI_TZ = "Разработать парсер\nНеобходимо разработать парсер с сайта Zakupki.gov"
+
+
+def test_site_probe_disclosure_required_when_failed() -> None:
+    bundle = _failed_zakupki_bundle()
+    silent = (
+        "Здравствуйте!\n"
+        "Соберу парсер под выгрузку закупок.\n"
+        "Срок — 7 дней. Стоимость — от 25 000 ₽."
+    )
+    issues = site_probe_disclosure_issues(silent, _ZAKUPKI_TZ, bundle)
+    assert "evidence:site_probe_undisclosed" in issues
+    assert "evidence:site_probe_no_budget_caveat" in issues
+
+    disclosed = (
+        "Здравствуйте!\n"
+        "Сайт пока не удалось открыть с моей стороны (таймаут/антибот неизвестен), "
+        "после пробы доступности уточню объём и бюджет.\n"
+        "Срок ориентир — 7 дней. Стоимость — от 25 000 ₽."
+    )
+    assert site_probe_disclosure_issues(disclosed, _ZAKUPKI_TZ, bundle) == []
+
+
+def test_site_probe_gate_skips_non_recon() -> None:
+    bundle = _failed_zakupki_bundle()
+    text = "Здравствуйте! Сделаю Telegram-бота. Срок — 5 дней. Стоимость — от 15 000 ₽."
+    assert site_probe_disclosure_issues(text, "Нужен Telegram-бот на aiogram", bundle) == []
+
+
+def test_site_probe_tech_note_when_verified() -> None:
+    bundle = _bundle_with_eligible()
+    tz = "Нужно спарсить контент с сайта torgi.gov.ru в CSV"
+    silent = GOOD_RESPONSE
+    issues = site_probe_disclosure_issues(silent, tz, bundle)
+    assert "evidence:site_probe_no_tech_note" in issues
+
+    with_tech = GOOD_RESPONSE + " Антибот и динамику HTML/JS учту после разведки."
+    assert site_probe_disclosure_issues(with_tech, tz, bundle) == []
+
+
+def test_compact_site_probe_on_failed_empty_verified() -> None:
+    bundle = _failed_zakupki_bundle()
+    assert compact_verified_evidence(bundle) is None
+    probe = compact_site_probe(bundle)
+    assert probe is not None
+    assert probe["disclosure_required"] is True
+    assert probe["status"] == "failed"
+    assert "dns_failure" in probe["error_codes"]
+    assert probe["input_refs"] == ["https://zakupki.gov.ru/"]
+    assert compact_site_probe(_bundle_with_eligible()) is None
+    assert compact_site_probe(None) is None
 
 
 def test_reference_bot_unused_gate() -> None:

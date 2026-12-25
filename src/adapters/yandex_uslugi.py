@@ -6,12 +6,13 @@ from the orchestrator (which is typically bound to Kwork storage).
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from src.adapters.yandex_urls import YANDEX_USLUGI_ORIGIN, yandex_order_url
 from src.analyzer.response_text import sanitize_buyer_field
@@ -282,6 +283,152 @@ def _is_executor_cab_missing(url: str) -> bool:
     return False
 
 
+_ORDERS_API_PATH = "/api/orders"
+_SPA_FETCH_HEADER_KEYS = frozenset(
+    {
+        "accept",
+        "x-csrf-token",
+        "x-app-version",
+        "x-expected-puid",
+        "x-requested-with",
+        "x-retpath-y",
+        "referer",
+        "user-agent",
+    }
+)
+
+
+def build_orders_api_url(
+    *,
+    captured_url: str | None = None,
+    listing_url: str | None = None,
+    page: int = 0,
+    drop_region: bool = True,
+) -> str:
+    """Build GET /api/orders URL; pagination uses 0-based ``p`` (not page/offset)."""
+    source = (captured_url or "").strip()
+    if source and _ORDERS_API_PATH in source:
+        parsed = urlparse(source)
+    else:
+        listing = urlparse((listing_url or "").strip() or f"{YANDEX_USLUGI_ORIGIN}/cab/orders")
+        q = parse_qs(listing.query, keep_blank_values=True)
+        if "type" not in q:
+            q["type"] = ["new"]
+        if "completely_moderated" not in q:
+            q["completely_moderated"] = ["1"]
+        if "with_suggested_to_me" not in q:
+            q["with_suggested_to_me"] = ["false"]
+        parsed = urlparse(f"{YANDEX_USLUGI_ORIGIN}{_ORDERS_API_PATH}")
+        parsed = parsed._replace(query=urlencode(q, doseq=True))
+
+    q = parse_qs(parsed.query, keep_blank_values=True)
+    if drop_region:
+        q.pop("region", None)
+    q["p"] = [str(max(0, int(page)))]
+    return urlunparse(parsed._replace(query=urlencode(q, doseq=True)))
+
+
+def parse_orders_api_payload(
+    payload: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], int | None, int | None]:
+    """Parse ``/api/orders`` JSON → listing cards + pagesCount/totalCount.
+
+    Expected shape::
+      ordersSearch.itemIds / pagesCount / totalCount
+      orders.items[uuid] → id, title, createTime, reactionsCount, ...
+    """
+    if not isinstance(payload, dict):
+        return [], None, None
+    search = payload.get("ordersSearch")
+    if not isinstance(search, dict):
+        search = {}
+    pages_count = search.get("pagesCount")
+    total_count = search.get("totalCount")
+    try:
+        pages_count_i = int(pages_count) if pages_count is not None else None
+    except (TypeError, ValueError):
+        pages_count_i = None
+    try:
+        total_count_i = int(total_count) if total_count is not None else None
+    except (TypeError, ValueError):
+        total_count_i = None
+
+    item_ids = search.get("itemIds")
+    if not isinstance(item_ids, list):
+        item_ids = []
+
+    orders_block = payload.get("orders")
+    items_map: dict[str, Any] = {}
+    if isinstance(orders_block, dict):
+        raw_items = orders_block.get("items")
+        if isinstance(raw_items, dict):
+            items_map = raw_items
+
+    cards: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_id in item_ids:
+        oid = str(raw_id or "").strip().lower()
+        if not oid or not _UUID_RE.fullmatch(oid) or oid in seen:
+            continue
+        seen.add(oid)
+        item = items_map.get(raw_id) or items_map.get(oid) or {}
+        if not isinstance(item, dict):
+            item = {}
+        title = str(item.get("title") or "").strip() or f"Заказ {oid[:8]}"
+        reactions = item.get("reactionsCount")
+        try:
+            responses_count = int(reactions) if reactions is not None else None
+        except (TypeError, ValueError):
+            responses_count = None
+        create_time = item.get("createTime")
+        published_at: datetime | None = None
+        if isinstance(create_time, (int, float)) and create_time > 0:
+            published_at = datetime.fromtimestamp(int(create_time), tz=timezone.utc)
+        elif isinstance(create_time, str) and create_time.strip().isdigit():
+            published_at = datetime.fromtimestamp(
+                int(create_time.strip()), tz=timezone.utc
+            )
+        cards.append(
+            {
+                "project_id": oid,
+                "url": yandex_order_url(oid),
+                "title": title[:300],
+                "budget_text": None,
+                "responses_count": responses_count,
+                "published_at": published_at,
+            }
+        )
+    return cards, pages_count_i, total_count_i
+
+
+def merge_order_cards_unique(
+    pages: list[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Stable merge of paginated card lists by ``project_id``."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for page_cards in pages:
+        for card in page_cards:
+            pid = str(card.get("project_id") or "").lower()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            out.append(card)
+    return out
+
+
+def spa_orders_fetch_headers(raw_headers: dict[str, str] | None) -> dict[str, str]:
+    """Keep only SPA headers needed for authenticated ``/api/orders`` fetch."""
+    out: dict[str, str] = {}
+    for key, value in (raw_headers or {}).items():
+        low = key.lower()
+        if low in _SPA_FETCH_HEADER_KEYS and value:
+            out[low] = value
+    if "accept" not in out:
+        out["accept"] = "application/json, text/plain, */*"
+    return out
+
+
 def parse_listing_from_html(html: str) -> list[dict[str, Any]]:
     """Regex fallback when JS evaluate is unavailable (fixtures / FakeBrowser)."""
     seen: set[str] = set()
@@ -502,11 +649,24 @@ def parse_order_from_html(html: str, order_id: str | None = None) -> dict[str, A
     }
 
 
-def _parse_published(value: str | None) -> datetime | None:
-    if not value:
+def _parse_published(value: Any) -> datetime | None:
+    if value is None or value == "":
         return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, (int, float)) and value > 0:
+        try:
+            return datetime.fromtimestamp(int(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    if text.isdigit():
+        try:
+            return datetime.fromtimestamp(int(text), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
 
@@ -769,16 +929,204 @@ class YandexUslugiAdapter:
                 "not_logged_in: редирект на passport — обнови yandex_storage.json"
             )
 
+    def _scan_via_orders_api(self, browser: Any) -> list[dict[str, Any]] | None:
+        """Fetch multi-page ``/api/orders`` feed via Playwright page + SPA CSRF.
+
+        Returns card dicts on success, or ``None`` to trigger DOM fallback.
+        """
+        ensure_page = getattr(browser, "_ensure_page", None)
+        if not callable(ensure_page):
+            return None
+        try:
+            page = ensure_page()
+        except Exception as exc:
+            logger.warning(
+                "yandex_scan_api_no_page source=%s err=%s", self.source_key, exc
+            )
+            return None
+
+        captured: list[dict[str, Any]] = []
+
+        def on_response(resp: Any) -> None:
+            try:
+                url = getattr(resp, "url", "") or ""
+                if _ORDERS_API_PATH not in url:
+                    return
+                body = None
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = None
+                req = getattr(resp, "request", None)
+                headers = {}
+                if req is not None:
+                    try:
+                        headers = dict(req.headers)
+                    except Exception:
+                        headers = {}
+                captured.append({"url": url, "headers": headers, "body": body})
+            except Exception:
+                return
+
+        page.on("response", on_response)
+        try:
+            if hasattr(browser, "wait_ms"):
+                browser.wait_ms(800)
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=60000)
+            except Exception as exc:
+                logger.warning(
+                    "yandex_scan_api_reload_failed source=%s err=%s",
+                    self.source_key,
+                    exc,
+                )
+                try:
+                    page.goto(
+                        self.listing_url,
+                        wait_until="domcontentloaded",
+                        timeout=60000,
+                    )
+                except Exception as goto_exc:
+                    logger.warning(
+                        "yandex_scan_api_goto_failed source=%s err=%s",
+                        self.source_key,
+                        goto_exc,
+                    )
+                    return None
+            if hasattr(page, "wait_for_timeout"):
+                page.wait_for_timeout(2000)
+            # Wait briefly for SPA XHR if reload raced ahead of listener.
+            for _ in range(10):
+                if captured:
+                    break
+                if hasattr(page, "wait_for_timeout"):
+                    page.wait_for_timeout(300)
+        finally:
+            try:
+                page.remove_listener("response", on_response)
+            except Exception:
+                pass
+
+        if not captured:
+            logger.warning(
+                "yandex_scan_api_no_capture source=%s", self.source_key
+            )
+            return None
+
+        first = captured[0]
+        spa_headers = spa_orders_fetch_headers(first.get("headers"))
+        if "x-csrf-token" not in spa_headers:
+            logger.warning(
+                "yandex_scan_api_no_csrf source=%s keys=%s",
+                self.source_key,
+                sorted(spa_headers.keys()),
+            )
+            return None
+
+        drop_region = bool(getattr(self.settings, "yandex_drop_region", True))
+        max_pages = max(1, int(getattr(self.settings, "yandex_listing_pages", 5) or 5))
+        pages_count: int | None = None
+        total_count: int | None = None
+        page_cards: list[list[dict[str, Any]]] = []
+
+        # Seed from first captured SPA body (usually p=0 with region).
+        seed_cards, pages_count, total_count = parse_orders_api_payload(
+            first.get("body") if isinstance(first.get("body"), dict) else None
+        )
+        # Always re-fetch from p=0 with our query (drop region) for freshness.
+        for p in range(max_pages):
+            if pages_count is not None and p >= pages_count:
+                break
+            api_url = build_orders_api_url(
+                captured_url=str(first.get("url") or ""),
+                listing_url=self.listing_url,
+                page=p,
+                drop_region=drop_region,
+            )
+            js = (
+                "async () => {\n"
+                f"  const url = {json.dumps(api_url)};\n"
+                f"  const headers = {json.dumps(spa_headers, ensure_ascii=False)};\n"
+                "  const res = await fetch(url, {credentials: 'include', headers});\n"
+                "  const text = await res.text();\n"
+                "  let json = null;\n"
+                "  try { json = JSON.parse(text); } catch (e) {}\n"
+                "  return {status: res.status, ok: res.ok, json};\n"
+                "}"
+            )
+            try:
+                raw = page.evaluate(js)
+            except Exception as exc:
+                logger.warning(
+                    "yandex_scan_api_fetch_failed source=%s p=%s err=%s",
+                    self.source_key,
+                    p,
+                    exc,
+                )
+                if p == 0:
+                    return None
+                break
+            if not isinstance(raw, dict) or not raw.get("ok"):
+                logger.warning(
+                    "yandex_scan_api_http_error source=%s p=%s status=%s",
+                    self.source_key,
+                    p,
+                    (raw or {}).get("status") if isinstance(raw, dict) else None,
+                )
+                if p == 0:
+                    return None
+                break
+            cards, pc, tc = parse_orders_api_payload(
+                raw.get("json") if isinstance(raw.get("json"), dict) else None
+            )
+            if pc is not None:
+                pages_count = pc
+            if tc is not None:
+                total_count = tc
+            if not cards:
+                break
+            page_cards.append(cards)
+
+        merged = merge_order_cards_unique(page_cards)
+        if not merged and seed_cards and not drop_region:
+            # Last resort: SPA body without re-fetch (region kept).
+            merged = seed_cards
+        if not merged:
+            return None
+
+        pages_fetched = len(page_cards) or 1
+        logger.info(
+            "yandex_scan source=%s cards=%d pages=%d total=%s via=api",
+            self.source_key,
+            len(merged),
+            pages_fetched,
+            total_count if total_count is not None else "?",
+        )
+        return merged
+
+    def _scan_via_dom(self, browser: Any) -> list[dict[str, Any]]:
+        raw_cards = browser.evaluate(LISTING_EXTRACTOR_JS)
+        if not isinstance(raw_cards, list) or not raw_cards:
+            snapshot = browser.snapshot()
+            raw_cards = parse_listing_from_html(snapshot)
+            self._ensure_logged_in(browser)
+        return list(raw_cards or [])
+
     def scan_new(self) -> list[ProjectPreview]:
         browser = self._get_browser()
+        via = "dom"
         try:
             browser.navigate(self.listing_url)
             self._ensure_logged_in(browser)
-            raw_cards = browser.evaluate(LISTING_EXTRACTOR_JS)
-            if not isinstance(raw_cards, list) or not raw_cards:
-                snapshot = browser.snapshot()
-                raw_cards = parse_listing_from_html(snapshot)
-                self._ensure_logged_in(browser)
+            raw_cards = self._scan_via_orders_api(browser)
+            if raw_cards is None:
+                logger.warning(
+                    "yandex_scan_api_fallback_dom source=%s", self.source_key
+                )
+                raw_cards = self._scan_via_dom(browser)
+                via = "dom"
+            else:
+                via = "api"
         except YandexAuthError:
             raise
         except Exception as exc:
@@ -802,9 +1150,12 @@ class YandexUslugiAdapter:
                     responses_count=item.get("responses_count"),
                 )
             )
-        logger.info(
-            "yandex_scan source=%s cards=%d", self.source_key, len(previews)
-        )
+        if via == "dom":
+            logger.info(
+                "yandex_scan source=%s cards=%d via=dom",
+                self.source_key,
+                len(previews),
+            )
         return previews
 
     def read_full(self, project_id: str) -> ProjectFull:

@@ -1,0 +1,30 @@
+{
+  "ordersSearch": {
+    "itemIds": [
+      "a5ec3f5d-6c83-4fc6-9034-56902af9a0ab",
+      "11111111-2222-3333-4444-555555555555"
+    ],
+    "pagesCount": 32,
+    "totalCount": 315
+  },
+  "orders": {
+    "items": {
+      "a5ec3f5d-6c83-4fc6-9034-56902af9a0ab": {
+        "id": "a5ec3f5d-6c83-4fc6-9034-56902af9a0ab",
+        "title": "Установить ии чат-виджет на сайт",
+        "description": "Нужен виджет с GPT",
+        "createTime": 1765100400,
+        "reactionsCount": 2,
+        "rubrics": [4479]
+      },
+      "11111111-2222-3333-4444-555555555555": {
+        "id": "11111111-2222-3333-4444-555555555555",
+        "title": "Telegram-бот на aiogram",
+        "description": "Заявки и админка",
+        "createTime": 1765090000,
+        "reactionsCount": 0,
+        "rubrics": [4772]
+      }
+    }
+  }
+}

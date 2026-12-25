@@ -20,6 +20,21 @@ def test_plan_two_stages_default() -> None:
     assert len(stages) == 2
     assert sum(a for _, a in stages) == 10000
     assert all(a >= 500 for _, a in stages)
+    assert all(a % 100 == 0 for _, a in stages)
+
+
+def test_plan_three_stages_round_to_100() -> None:
+    project = _project(
+        "Доработать 2 Telegram-бота",
+        "Аудит и два бота по ТЗ с поддержкой клиентов.",
+    )
+    # Same total as the AI-looking 2300/5175/4025 screenshot case.
+    stages = plan_offer_stages(11500, project)
+    assert len(stages) == 3
+    assert sum(a for _, a in stages) == 11500
+    assert all(a % 100 == 0 for _, a in stages)
+    assert stages[1][1] != 5175
+    assert stages[2][1] != 4025
 
 
 def test_plan_three_stages_from_title_only() -> None:
@@ -27,6 +42,7 @@ def test_plan_three_stages_from_title_only() -> None:
     stages = plan_offer_stages(35000, project)
     assert len(stages) == 3
     assert sum(a for _, a in stages) == 35000
+    assert all(a % 100 == 0 for _, a in stages)
     project = _project(
         "Доработать 2 Telegram-бота",
         "Проект №1: бот учёта контактов. Проект №2: клиентский бот поддержки.",

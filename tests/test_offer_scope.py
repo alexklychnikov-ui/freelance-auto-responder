@@ -51,6 +51,7 @@ def test_large_parse_mix_raises_listed_toward_fair() -> None:
     assert mix == 0.65
     old = pick_listed_offer_price(project, fair=3600, mix=0.15)
     new = pick_listed_offer_price(project, fair=3600, mix=mix)
+    # Raw mix was 2240/3040; listed offers round to nearest 100.
     assert old == 2200
     assert new == 3000
     assert new > old

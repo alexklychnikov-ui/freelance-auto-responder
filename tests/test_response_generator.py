@@ -153,6 +153,11 @@ def test_banned_phrase_triggers_retry(monkeypatch) -> None:
         temperature: float = 0.75,
         model: str | None = None,
     ):
+        if (
+            "Перепиши отклик живее" in str(user.get("instruction") or "")
+            or ("draft" in user and "instruction" in user)
+        ):
+            return str(user.get("draft") or "")
         calls.append(json.dumps(user, ensure_ascii=False))
         if len(calls) == 1:
             return "Добрый день! С удовольствием помогу с вашим проектом."

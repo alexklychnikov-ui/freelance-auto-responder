@@ -1435,9 +1435,26 @@ _SUBMITTED_CHROME_LINE_RE = re.compile(
     r"ваш\s+отклик|"
     r"редактировать(?:\s+отказаться.*)?"
     r"|отказаться.*"
+    r"|показать\s+весь\s+текст"
+    r"|сделаю\s+за\s+\d+\s+дн\w*"
     r")$",
     re.I,
 )
+_SUBMITTED_COLLAPSE_RE = re.compile(r"показать\s+весь\s+текст", re.I)
+_EXPAND_SUBMITTED_OFFER_JS = """() => {
+  const re = /показать\\s+весь\\s+текст/i;
+  const nodes = Array.from(
+    document.querySelectorAll('a, button, [role="button"], span, div')
+  );
+  for (const el of nodes) {
+    const t = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (re.test(t) && t.length < 80) {
+      el.click();
+      return true;
+    }
+  }
+  return false;
+}"""
 # «чат» не режем здесь: \b срабатывает перед дефисом («чат-агенты») и
 # обрезает тело отклика. UI-кнопка «Чат» уже отсекается по ^чат$ в цикле строк.
 _SUBMITTED_META_CUT_RE = re.compile(
@@ -1507,6 +1524,7 @@ def parse_submitted_offer_from_text(text: str) -> FlruSubmittedOffer:
         if digits:
             price = digits
 
+    saw_collapse_control = bool(_SUBMITTED_COLLAPSE_RE.search(chunk))
     body_lines: list[str] = []
     lines = chunk.splitlines()
     for i, line in enumerate(lines):
@@ -1542,6 +1560,14 @@ def parse_submitted_offer_from_text(text: str) -> FlruSubmittedOffer:
     body = _clean_submitted_description(
         re.sub(r"\n{3,}", "\n\n", "\n".join(body_lines)).strip()
     )
+    if saw_collapse_control or _submitted_looks_truncated(body):
+        return FlruSubmittedOffer(
+            ok=False,
+            error="collapsed_preview",
+            description=body,
+            price=price,
+            delivery_days=delivery_days,
+        )
     if len(body) < 20:
         return FlruSubmittedOffer(
             ok=False, error="empty_body", price=price, delivery_days=delivery_days
@@ -1551,12 +1577,50 @@ def parse_submitted_offer_from_text(text: str) -> FlruSubmittedOffer:
     )
 
 
+def _submitted_looks_truncated(description: str) -> bool:
+    return bool(_SUBMITTED_COLLAPSE_RE.search(description or ""))
+
+
 def _submitted_looks_dirty(description: str) -> bool:
+    if _submitted_looks_truncated(description):
+        return True
     low = (description or "").lower()
     # Не флагаем «чат-агенты»/«чат-бот»: \bчат\b матчит префикс до дефиса.
     return bool(
         re.search(r"редактировать|отказаться от заказа|стоимость работ\s*:", low)
     )
+
+
+def _gate_submitted_offer(offer: FlruSubmittedOffer) -> FlruSubmittedOffer:
+    """Reject collapsed UI preview so callers never treat it as a full body."""
+    if not offer.ok:
+        return offer
+    if _submitted_looks_truncated(offer.description):
+        return FlruSubmittedOffer(
+            ok=False,
+            error="collapsed_preview",
+            description=offer.description,
+            price=offer.price,
+            delivery_days=offer.delivery_days,
+        )
+    return offer
+
+
+def _try_expand_submitted_offer(browser: BrowserClient) -> bool:
+    """Click FL.ru «Показать весь текст» if the submitted offer is collapsed."""
+    try:
+        clicked = browser.evaluate(_EXPAND_SUBMITTED_OFFER_JS)
+    except Exception as exc:
+        logger.info("flru_submitted_expand_failed err=%s", exc)
+        return False
+    if not clicked:
+        return False
+    if hasattr(browser, "wait_ms"):
+        try:
+            browser.wait_ms(900)
+        except Exception:
+            pass
+    return True
 
 
 def read_submitted_offer_text(
@@ -1574,6 +1638,10 @@ def read_submitted_offer_text(
     except Exception as exc:
         return FlruSubmittedOffer(ok=False, error=f"navigate_failed: {exc}")
 
+    expanded = _try_expand_submitted_offer(browser)
+    if expanded:
+        logger.info("flru_submitted_expanded project_id=%s", pid)
+
     # Prefer line-oriented innerText — DOM walk often swallows chrome into parents.
     inner = ""
     try:
@@ -1588,7 +1656,7 @@ def read_submitted_offer_text(
         return FlruSubmittedOffer(ok=False, error="not_logged_in")
     parsed = parse_submitted_offer_from_text(inner)
     if parsed.ok and not _submitted_looks_dirty(parsed.description):
-        return parsed
+        return _gate_submitted_offer(parsed)
 
     try:
         raw = browser.evaluate(SUBMITTED_OFFER_EXTRACTOR_JS)
@@ -1604,11 +1672,13 @@ def read_submitted_offer_text(
             delivery_days = None
         desc = _clean_submitted_description(str(raw["description"]))
         if desc and not _submitted_looks_dirty(desc):
-            return FlruSubmittedOffer(
-                description=desc,
-                price=(str(raw["price"]) if raw.get("price") else None),
-                delivery_days=delivery_days,
-                ok=True,
+            return _gate_submitted_offer(
+                FlruSubmittedOffer(
+                    description=desc,
+                    price=(str(raw["price"]) if raw.get("price") else None),
+                    delivery_days=delivery_days,
+                    ok=True,
+                )
             )
         # Dirty DOM → re-parse cleaned blob / innerText.
         reparsed = parse_submitted_offer_from_text(
@@ -1629,21 +1699,33 @@ def read_submitted_offer_text(
                     delivery_days=delivery_days,
                     ok=True,
                 )
-            return reparsed
+            return _gate_submitted_offer(reparsed)
 
     if parsed.ok:
         cleaned = _clean_submitted_description(parsed.description)
-        if cleaned:
-            return FlruSubmittedOffer(
-                description=cleaned,
-                price=parsed.price,
-                delivery_days=parsed.delivery_days,
-                ok=True,
+        if cleaned and not _submitted_looks_dirty(cleaned):
+            return _gate_submitted_offer(
+                FlruSubmittedOffer(
+                    description=cleaned,
+                    price=parsed.price,
+                    delivery_days=parsed.delivery_days,
+                    ok=True,
+                )
             )
+
+    if parsed.error == "collapsed_preview":
+        return FlruSubmittedOffer(
+            ok=False,
+            error="collapsed_preview",
+            description=parsed.description,
+            price=parsed.price,
+            delivery_days=parsed.delivery_days,
+        )
 
     snap = ""
     try:
-        snap = browser.snapshot() or ""
+        snap_raw = browser.snapshot()
+        snap = snap_raw if isinstance(snap_raw, str) else ""
     except Exception:
         snap = ""
     if snap:
@@ -1655,9 +1737,11 @@ def read_submitted_offer_text(
             )
             return FlruSubmittedOffer(ok=False, error="not_logged_in")
         html_parsed = parse_submitted_offer_from_text(snap)
-        if html_parsed.ok:
-            return html_parsed
+        if html_parsed.ok and not _submitted_looks_dirty(html_parsed.description):
+            return _gate_submitted_offer(html_parsed)
         if html_parsed.error == "not_logged_in":
+            return html_parsed
+        if html_parsed.error == "collapsed_preview":
             return html_parsed
 
     err = None

@@ -58,6 +58,7 @@ _CB_SOURCE = {
     "flru_manual": "flm",
     "tz_manual": "tzm",
     "kwork_dev_it": "kdi",
+    "kwork_design_mp": "kdm",
     "kwork_c5": "kc5",
     "kwork_c15": "kc15",
     "kwork_manual": "kwm",

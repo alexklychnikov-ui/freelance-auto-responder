@@ -5,8 +5,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 from src.analyzer.context_compress import compress_context_text
-from src.analyzer.landing_case import is_landing_project, landing_scoring_context
+from src.analyzer.design_mp_profile import (
+    createimage_scoring_context,
+    is_design_mp_project,
+)
 from src.analyzer.github_stack import load_github_stack
+from src.analyzer.landing_case import is_landing_project, landing_scoring_context
 from src.analyzer.lightrag_http import search_lightrag_http
 from src.config import Settings, get_settings
 from src.models import ProjectFull
@@ -121,6 +125,8 @@ class LightRagClient:
             )
         if is_landing_project(project):
             parts.append(landing_scoring_context())
+        if is_design_mp_project(project):
+            parts.append(createimage_scoring_context())
         return "\n\n".join(parts)
 
     def get_full_context(self) -> str:

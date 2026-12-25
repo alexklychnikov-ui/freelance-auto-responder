@@ -117,11 +117,21 @@ _DATA_SOURCE_HINTS = (
     "парсится",
     "парсинг",
     "парсить",
+    "парсер",
+    "с сайта",
+    "сайта",
+    "спарсить",
+    "скрапить",
     "источник",
     "отсюда",
     "собирать с",
     "данные с",
 )
+
+# Truncated / informal gov hosts → real landing URL
+_HOST_ALIASES: dict[str, str] = {
+    "zakupki.gov": "https://zakupki.gov.ru/",
+}
 _REFERENCE_HINTS = (
     "аналог",
     "пример",
@@ -221,6 +231,14 @@ def _is_file_ext_host(url: str) -> bool:
     return tld in _FILE_EXT_TLDS
 
 
+def _apply_host_alias(url: str) -> str:
+    host = _host_of(url)
+    if not host:
+        return url
+    alias = _HOST_ALIASES.get(host)
+    return alias if alias else url
+
+
 def _normalize_url(raw: str) -> str:
     s = _strip_trailing_punct(raw)
     if not s:
@@ -229,7 +247,7 @@ def _normalize_url(raw: str) -> str:
         s = "https://" + s
     elif "://" not in s:
         s = "https://" + s
-    return s
+    return _apply_host_alias(s)
 
 
 def _dedupe_key(url: str) -> str:

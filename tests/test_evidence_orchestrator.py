@@ -298,6 +298,8 @@ async def test_ensure_evidence_collects_and_stores_when_enabled(
     text = await orch._generate_response_text(offer)
     assert text
     mock_ev.collect.assert_called_once()
+    collect_kwargs = mock_ev.collect.call_args.kwargs
+    assert collect_kwargs.get("use_browser_fallback") is True
     assert offer.evidence is not None
     assert offer.evidence.status == "complete"
     assert len(offer.evidence.facts) == 1

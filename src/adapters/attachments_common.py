@@ -2,13 +2,20 @@
 # Quark platform in product language maps to Kwork adapter (no separate quark module).
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
 from xml.etree import ElementTree as ET
+
+import httpx
+
+from src.analyzer.openai_compat import post_chat
+from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +25,31 @@ DEFAULT_MAX_CHARS_TOTAL = 20_000
 MAX_ZIP_MEMBERS = 20
 MAX_ZIP_MEMBER_BYTES = 2_000_000
 MAX_ZIP_MEMBER_CHARS = 8_000
+_VISION_OCR_EMPTY_NOTE = "[фото-вложение, текст не распознан]"
+_VISION_REF_PHOTO_NOTE = "[референс-фото]"
+_IMAGE_NAME_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+_OCR_DECIMAL_LINE_RE = re.compile(r"^\d+\.\d+$")
+_VISION_REFUSAL_RE = re.compile(
+    r"(?is)("
+    r"please upload|"
+    r"upload the image|"
+    r"like me to transcribe|"
+    r"can['’]t read|"
+    r"cannot read|"
+    r"unable to (?:read|transcribe|extract|see)|"
+    r"no(?:\s+readable)?\s+text|"
+    r"text not (?:found|recognized|recognised)|"
+    r"i(?:['’]m| am) (?:sorry|unable)|"
+    r"as an ai|"
+    r"don['’]t see (?:an |the )?image|"
+    r"not (?:an |a )?image"
+    r")"
+)
+_MIN_OCR_IMAGE_BYTES = {
+    "image/jpeg": 4,
+    "image/png": 33,
+    "image/webp": 16,
+}
 
 _TEXT_LIKE_SUFFIXES = (
     ".txt",
@@ -185,6 +217,112 @@ def _extract_zip(data: bytes) -> str:
     return "\n\n".join(parts).strip()
 
 
+def _image_mime(data: bytes) -> str | None:
+    if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _ocr_image_mime(data: bytes) -> str | None:
+    mime = _image_mime(data)
+    if not mime:
+        return None
+    if len(data) < _MIN_OCR_IMAGE_BYTES[mime]:
+        return None
+    return mime
+
+
+def _is_vision_refusal(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if len(raw) > 280:
+        return False
+    return bool(_VISION_REFUSAL_RE.search(raw))
+
+
+def _is_ocr_noise(text: str) -> bool:
+    """True for vision garbage (repeated decimals / short spam), not real OCR."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    decimal_hits = sum(1 for ln in lines if _OCR_DECIMAL_LINE_RE.match(ln))
+    if len(lines) >= 2 and decimal_hits / len(lines) >= 0.5:
+        return True
+    unique = set(lines)
+    if len(lines) >= 5 and len(unique) <= 2:
+        return True
+    tokens = re.findall(r"\S+", raw)
+    if tokens and Counter(tokens).most_common(1)[0][1] >= 5:
+        return True
+    if len(lines) >= 5:
+        short = [ln for ln in lines if len(ln) <= 8]
+        if len(short) / len(lines) >= 0.7 and len(set(short)) <= 3:
+            return True
+    return False
+
+
+def _extract_image_via_vision(data: bytes, filename: str) -> str:
+    """OCR image via OpenAI-compatible vision chat. Fail-open → empty string."""
+    try:
+        mime = _ocr_image_mime(data)
+        if not mime:
+            return ""
+        settings = get_settings()
+        data_url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        body: dict[str, Any] = {
+            "model": settings.openai_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Extract all readable text from this image. "
+                                "Return plain text only, keep the original language. "
+                                "No commentary."
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": data_url},
+                        },
+                    ],
+                }
+            ],
+            "temperature": 0,
+        }
+        url = f"{settings.openai_base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {settings.openai_api_key}",
+            "Content-Type": "application/json",
+        }
+        timeout = httpx.Timeout(120.0, connect=30.0)
+        with httpx.Client(timeout=timeout) as client:
+            response = post_chat(client, url, headers=headers, body=body)
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            text = str(content or "").strip()
+            if _is_vision_refusal(text):
+                return ""
+            return text
+    except Exception:
+        logger.warning(
+            "attachment_vision_ocr_failed filename=%s",
+            filename,
+            exc_info=True,
+        )
+        return ""
+
+
 def extract_text_from_bytes(
     data: bytes,
     filename: str,
@@ -206,6 +344,16 @@ def extract_text_from_bytes(
         if _allow_zip and name.endswith(".zip"):
             return _extract_zip(data)
         if any(name.endswith(sfx) for sfx in _SKIP_ARCHIVE_SUFFIXES):
+            return ""
+        mime = _ocr_image_mime(data)
+        if mime:
+            text = _extract_image_via_vision(data, filename)
+            if text.strip():
+                if _is_ocr_noise(text):
+                    return _VISION_REF_PHOTO_NOTE
+                return text
+            return _VISION_OCR_EMPTY_NOTE
+        if any(name.endswith(sfx) for sfx in _IMAGE_NAME_SUFFIXES):
             return ""
     except Exception:
         logger.exception("attachment_extract_failed filename=%s", filename)

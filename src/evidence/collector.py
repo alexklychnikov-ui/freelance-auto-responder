@@ -19,6 +19,10 @@ from src.evidence.models import EvidenceBundle, EvidenceFact, EvidenceSource
 from src.evidence.normalize import normalize_content
 from src.evidence.recon import is_recon_target, run_site_recon
 from src.evidence.researcher import build_insights, extract_facts_from_text
+from src.evidence.yclients_booking import (
+    fetch_yclients_booking_content,
+    is_yclients_booking_url,
+)
 from src.models import ProjectFull
 
 logger = logging.getLogger(__name__)
@@ -69,6 +73,38 @@ def _map_status(content: SourceContent) -> str:
     if err.startswith("blocked_") or err in _SSRF_REJECT_CODES:
         return "rejected"
     return "unavailable"
+
+
+def _maybe_yclients_booking(
+    url: str,
+    content: SourceContent,
+    *,
+    timeout: float,
+    client=None,
+) -> SourceContent:
+    """If HTML/SPA fetch failed on a YClients booking URL, try public widget APIs."""
+    if content.error_code is None and content.text:
+        return content
+    if content.error_code in _SSRF_REJECT_CODES or content.error_code == "too_large":
+        return content
+    if not is_yclients_booking_url(url):
+        return content
+    yc = fetch_yclients_booking_content(url, timeout=timeout, client=client)
+    if yc is not None and yc.text:
+        return yc
+    return content
+
+
+def _resolve_browser_fallback(
+    use_browser_fallback: bool | None,
+    settings,
+) -> bool:
+    """None → settings.evidence_browser_fallback (default True); explicit bool wins."""
+    if use_browser_fallback is not None:
+        return bool(use_browser_fallback)
+    if settings is not None:
+        return bool(getattr(settings, "evidence_browser_fallback", True))
+    return True
 
 
 def _resolve_injected_raw(
@@ -158,12 +194,14 @@ class EvidenceService:
         candidate: ResourceCandidate,
         *,
         timeout: float = 60.0,
-        use_browser_fallback: bool = False,
+        use_browser_fallback: bool | None = None,
         client=None,
         project_text: str | None = None,
+        settings=None,
     ) -> EvidenceSource:
         """Fetch one candidate into EvidenceSource. No LLM / extraction."""
         now = datetime.now(timezone.utc)
+        resolved_browser = _resolve_browser_fallback(use_browser_fallback, settings)
         base = EvidenceSource(
             id=_source_id(candidate.input_ref),
             kind=candidate.kind,
@@ -203,9 +241,15 @@ class EvidenceService:
             timeout=timeout,
             client=client,
         )
+        content = _maybe_yclients_booking(
+            candidate.input_ref,
+            content,
+            timeout=timeout,
+            client=client,
+        )
 
         if (
-            use_browser_fallback
+            resolved_browser
             and content.error_code
             and content.error_code not in _SSRF_REJECT_CODES
             and content.error_code != "too_large"
@@ -240,7 +284,7 @@ class EvidenceService:
         http_client=None,
         fetch: bool = True,
         injected_texts: Mapping[str, str] | None = None,
-        use_browser_fallback: bool = False,
+        use_browser_fallback: bool | None = None,
         max_facts_per_source: int = 7,
         recon_max_pages: int | None = None,
         extra_candidates: Sequence[ResourceCandidate] | None = None,
@@ -249,12 +293,16 @@ class EvidenceService:
 
         When ``fetch=False``, use ``injected_texts`` (url/host → raw HTML/text)
         for offline tests. No orchestrator wiring.
+
+        ``use_browser_fallback``: ``None`` resolves from
+        ``settings.evidence_browser_fallback`` (default True); explicit bool wins.
         """
         t0 = time.perf_counter()
         now = datetime.now(timezone.utc)
         resolved_max = max_urls
         resolved_timeout = timeout
         resolved_recon = recon_max_pages
+        resolved_browser = _resolve_browser_fallback(use_browser_fallback, settings)
         if settings is not None:
             if resolved_max is None:
                 resolved_max = int(getattr(settings, "evidence_max_urls", 3))
@@ -383,8 +431,14 @@ class EvidenceService:
                     timeout=resolved_timeout,
                     client=http_client,
                 )
+                content = _maybe_yclients_booking(
+                    candidate.input_ref,
+                    content,
+                    timeout=resolved_timeout,
+                    client=http_client,
+                )
                 if (
-                    use_browser_fallback
+                    resolved_browser
                     and content.error_code
                     and content.error_code not in _SSRF_REJECT_CODES
                     and content.error_code != "too_large"

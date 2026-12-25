@@ -386,3 +386,138 @@ def test_fetch_url_extracts_docx_binary() -> None:
     assert out.error_code is None
     assert out.text is not None
     assert "Evidence DOCX body" in out.text
+
+
+def test_collect_browser_fallback_on_empty_content() -> None:
+    """HTTP SPA shell → empty_content; browser fallback yields verified text."""
+    from src.models import ProjectFull
+
+    project = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="spa-1",
+        url="https://kwork.ru/projects/spa-1",
+        title="Парсер yclients",
+        full_description="Нужен парсер https://n1091550.yclients.com/company/1",
+    )
+    http_empty = SourceContent(
+        final_url="https://n1091550.yclients.com/company/1",
+        status_code=200,
+        content_type="text/html",
+        text=None,
+        error_code="empty_content",
+        method="http",
+    )
+    browser_ok = SourceContent(
+        final_url="https://n1091550.yclients.com/company/1",
+        status_code=200,
+        content_type="text/html",
+        text=(
+            "Онлайн-запись · Услуги · Мастера · Прайс · Контакты · "
+            "Записаться на стрижку"
+        ),
+        error_code=None,
+        method="browser",
+        title="Салон",
+    )
+    with (
+        patch("src.evidence.collector.fetch_url", return_value=http_empty) as m_http,
+        patch(
+            "src.evidence.collector.fetch_yclients_booking_content",
+            return_value=None,
+        ),
+        patch(
+            "src.evidence.collector.fetch_with_browser",
+            return_value=browser_ok,
+        ) as m_browser,
+    ):
+        bundle = EvidenceService().collect(
+            project,
+            fetch=True,
+            max_urls=1,
+            use_browser_fallback=True,
+            recon_max_pages=0,
+        )
+
+    m_http.assert_called()
+    m_browser.assert_called()
+    verified = [s for s in bundle.sources if s.status == "verified"]
+    assert len(verified) == 1
+    assert verified[0].fetch_method == "browser"
+    assert verified[0].error_code is None
+    assert verified[0].content_hash
+
+
+def test_collect_no_browser_fallback_when_disabled() -> None:
+    """use_browser_fallback=False → empty_content stays unavailable."""
+    from src.models import ProjectFull
+
+    project = ProjectFull(
+        platform="kwork",
+        source_key="kwork_dev_it",
+        project_id="spa-2",
+        url="https://kwork.ru/projects/spa-2",
+        title="Парсер SPA",
+        full_description="Сайт https://spa-shell.example.com/",
+    )
+    http_empty = SourceContent(
+        final_url="https://spa-shell.example.com/",
+        status_code=200,
+        content_type="text/html",
+        text=None,
+        error_code="empty_content",
+        method="http",
+    )
+    with (
+        patch("src.evidence.collector.fetch_url", return_value=http_empty),
+        patch("src.evidence.collector.fetch_with_browser") as m_browser,
+    ):
+        bundle = EvidenceService().collect(
+            project,
+            fetch=True,
+            max_urls=1,
+            use_browser_fallback=False,
+            recon_max_pages=0,
+        )
+
+    m_browser.assert_not_called()
+    assert len(bundle.sources) == 1
+    assert bundle.sources[0].status == "unavailable"
+    assert bundle.sources[0].error_code == "empty_content"
+    assert bundle.sources[0].fetch_method == "http"
+
+
+def test_browser_waits_for_usable_body_text() -> None:
+    """After goto, poll innerText until ≥80 chars (not fixed 1.5s only)."""
+    from src.evidence.fetcher import (
+        _BROWSER_MIN_BODY_CHARS,
+        fetch_with_browser,
+    )
+
+    fake_page = MagicMock()
+    fake_page.url = "https://example.com/"
+    # First polls: shell still empty; then SPA hydrates.
+    fake_page.evaluate.side_effect = [0, 10, _BROWSER_MIN_BODY_CHARS + 5]
+    spa_html = (
+        "<html><head><title>SPA</title></head>"
+        "<body>" + ("x" * (_BROWSER_MIN_BODY_CHARS + 5)) + "</body></html>"
+    )
+    fake_browser = MagicMock()
+    fake_browser._storage_state_path = None
+    fake_browser._ensure_page.return_value = fake_page
+    fake_browser.snapshot.return_value = spa_html
+
+    with (
+        patch("src.evidence.ssrf.socket.getaddrinfo", side_effect=_public_addrinfo),
+        patch(
+            "src.evidence.fetcher.PlaywrightBrowserAdapter",
+            return_value=fake_browser,
+        ),
+    ):
+        out = fetch_with_browser("https://example.com/", timeout=5.0)
+
+    assert fake_page.evaluate.call_count == 3
+    assert fake_page.wait_for_timeout.call_count >= 2
+    assert out.error_code is None
+    assert out.method == "browser"
+    assert out.text is not None

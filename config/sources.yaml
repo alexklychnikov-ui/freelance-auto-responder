@@ -1,12 +1,22 @@
 sources:
+  # id оставлен kwork_dev_it (source_key в БД). URL = лента «Любимые» аккаунта
+  # (session KWORK_STORAGE_STATE), не узкий c=11. Иначе парсинг/сайты/переводы
+  # из отмеченных рубрик не попадают в скан (напр. 3276188, 3275761).
   - id: kwork_dev_it
     platform: kwork
     enabled: true
-    url: https://kwork.ru/projects?c=11
+    url: https://kwork.ru/projects?a=1
     scan_interval_minutes: 15
     bootstrap: true
 
-  # c=5 / c=15 — не IT (дизайн/макеты/баннеры). Early ping шёл до GPT-фильтра → спам.
+  - id: kwork_design_mp
+    platform: kwork
+    enabled: true
+    url: https://kwork.ru/projects?fc=286
+    scan_interval_minutes: 15
+    bootstrap: true
+
+  # Узкие c=* больше не нужны: любимые рубрики уже в ?a=1. Оставлены выключенными.
   - id: kwork_c5
     platform: kwork
     enabled: false
@@ -26,7 +36,7 @@ sources:
     enabled: true
     # kind=5 = «Лента заказов»; kind=1 under auth has no page>1 (404, ~19 cards only)
     url: https://www.fl.ru/projects/?kind=5&for_all=1
-    scan_interval_minutes: 30
+    scan_interval_minutes: 15
     bootstrap: true
     filters:
       skip_closed: true
@@ -52,7 +62,7 @@ sources:
   - id: yandex_uslugi_it
     platform: yandex_uslugi
     enabled: true
-    url: https://uslugi.yandex.ru/cab/orders?completely_moderated=1&rubric=4479&rubric=4772&rubric=4781&rubric=4789&type=new
+    url: https://uslugi.yandex.ru/cab/orders?completely_moderated=1&rubric=4479&rubric=4772&rubric=4781&rubric=4789&rubric=%2Fkomp_utery-i-it%2Fsajty-pod-kluc&type=new
     scan_interval_minutes: 30
     bootstrap: true
 

@@ -1689,6 +1689,37 @@ def _has_custom_price_input(browser: BrowserClient) -> bool:
         return False
 
 
+def _offer_form_looks_ready(browser: BrowserClient) -> bool:
+    """True when price input, form shell, or payment UI is present."""
+    if _has_custom_price_input(browser):
+        return True
+    if _payment_items_count(browser) >= 2:
+        return True
+    if _stages_block_enabled(browser):
+        return True
+    state = _read_offer_form_state(browser)
+    return bool(state.get("hasForm"))
+
+
+def _wait_offer_form_ready(
+    browser: BrowserClient, *, timeout_ms: int = 3000, interval_ms: int = 250
+) -> bool:
+    """Poll until offer form looks ready; False on timeout (caller still continues)."""
+    if timeout_ms < 0:
+        timeout_ms = 0
+    if interval_ms <= 0:
+        interval_ms = 250
+    elapsed = 0
+    while True:
+        if _offer_form_looks_ready(browser):
+            return True
+        if elapsed >= timeout_ms:
+            return False
+        if hasattr(browser, "wait_ms"):
+            browser.wait_ms(interval_ms)
+        elapsed += interval_ms
+
+
 def _read_custom_price_value(browser: BrowserClient) -> str:
     try:
         raw = browser.evaluate(
@@ -1744,7 +1775,7 @@ def _prime_payment_ui(browser: BrowserClient, price: str) -> bool:
     if not _fill_price(browser, str(price)):
         return False
     if hasattr(browser, "wait_ms"):
-        browser.wait_ms(800)
+        browser.wait_ms(400)
     for attempt in range(12):
         if _payment_items_count(browser) >= 2:
             return True
@@ -2358,7 +2389,7 @@ def _finalize_offer_form(
 ) -> dict[str, Any]:
     milestone = _select_milestone_payment(browser)
     if hasattr(browser, "wait_ms"):
-        browser.wait_ms(1000)
+        browser.wait_ms(400)
 
     stages_result = _fill_offer_stages(browser, stages)
     if not stages_result.get("ok"):
@@ -2377,7 +2408,7 @@ def _finalize_offer_form(
             read_title = _read_order_title(browser)
     deadline_result = _fill_deadline(browser, delivery_days)
     if not deadline_result.get("ok") and hasattr(browser, "wait_ms"):
-        browser.wait_ms(1500)
+        browser.wait_ms(800)
         deadline_result = _fill_deadline(browser, delivery_days)
 
     milestone_selected, stages_read, reassert_stages = _reassert_milestone_payment(
@@ -2424,7 +2455,7 @@ def _prepare_lump_sum_offer(
     """Fill lump-sum offer (no payment cards / stages UI). Submit not clicked."""
     price_ok = _fill_price(browser, str(price))
     if hasattr(browser, "wait_ms"):
-        browser.wait_ms(400)
+        browser.wait_ms(200)
     desc_ok = _fill_description(browser, text)
     title_ok = True
     read_title = ""
@@ -2436,7 +2467,7 @@ def _prepare_lump_sum_offer(
             read_title = _read_order_title(browser)
     deadline_result = _fill_deadline(browser, delivery_days)
     if not deadline_result.get("ok") and hasattr(browser, "wait_ms"):
-        browser.wait_ms(1500)
+        browser.wait_ms(800)
         deadline_result = _fill_deadline(browser, delivery_days)
 
     _autosave_wait(browser, wait_ms=5000)
@@ -3243,7 +3274,7 @@ class KworkAdapter:
             return
         self.browser.navigate("https://kwork.ru/")
         if hasattr(self.browser, "wait_ms"):
-            self.browser.wait_ms(1000)
+            self.browser.wait_ms(500)
         if not is_logged_in(self.browser):
             ensure_logged_in(self.browser, self.kwork_credentials)
 
@@ -3262,7 +3293,7 @@ class KworkAdapter:
         elif not self.auto_login:
             self.browser.navigate("https://kwork.ru/")
             if hasattr(self.browser, "wait_ms"):
-                self.browser.wait_ms(1000)
+                self.browser.wait_ms(500)
             if not is_logged_in(self.browser):
                 return SubmitResult(
                     success=False,
@@ -3276,8 +3307,7 @@ class KworkAdapter:
 
         offer_url = kwork_offer_form_url(project_id)
         self.browser.navigate(offer_url)
-        if hasattr(self.browser, "wait_ms"):
-            self.browser.wait_ms(6000)
+        _wait_offer_form_ready(self.browser, timeout_ms=3000, interval_ms=250)
 
         if not is_logged_in(self.browser):
             return SubmitResult(
@@ -3373,7 +3403,7 @@ class KworkAdapter:
 
         price_ok = _fill_price(self.browser, str(price))
         if hasattr(self.browser, "wait_ms"):
-            self.browser.wait_ms(400)
+            self.browser.wait_ms(200)
         stages = plan_offer_stages(int(price), project)
         clean_text = _strip_stage_title_leakage(text, stages)
         desc_ok = _fill_description(self.browser, clean_text)

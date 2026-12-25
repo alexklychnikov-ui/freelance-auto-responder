@@ -10,6 +10,8 @@ from src.adapters.flru import (
     FlruAdapter,
     FlruAuthError,
     _clean_submitted_description,
+    _submitted_looks_dirty,
+    _submitted_looks_truncated,
     cookie_header_from_storage,
     detect_flru_requires_paid_response,
     flru_page_looks_logged_out,
@@ -572,15 +574,33 @@ def test_flru_page_looks_logged_out_false_when_offer_present() -> None:
     assert flru_page_looks_logged_out(text) is False
 
 
+def _flru_eval_side_effect(*pages: object):
+    """First evaluate call is expand-click JS; remaining are page reads."""
+    calls = {"n": 0}
+    pages_list = list(pages)
+
+    def _side_effect(js: str):
+        script = str(js or "")
+        if "показать" in script.lower() and "весь" in script.lower():
+            return False
+        idx = calls["n"]
+        calls["n"] = idx + 1
+        if idx >= len(pages_list):
+            return pages_list[-1] if pages_list else ""
+        return pages_list[idx]
+
+    return _side_effect
+
+
 def test_read_submitted_offer_text_guest_not_logged_in() -> None:
     browser = MagicMock()
-    browser.evaluate.side_effect = [
+    browser.evaluate.side_effect = _flru_eval_side_effect(
         (
             "Регистрация / Вход / Откликнуться\n"
             "Нужен бот для Telegram\n"
             "Откликнуться на проект\n"
         ),
-    ]
+    )
     snap = read_submitted_offer_text(browser, "5516239")
     assert not snap.ok
     assert snap.error == "not_logged_in"
@@ -589,14 +609,14 @@ def test_read_submitted_offer_text_guest_not_logged_in() -> None:
 
 def test_read_submitted_offer_text_prefers_inner_text() -> None:
     browser = MagicMock()
-    browser.evaluate.side_effect = [
+    browser.evaluate.side_effect = _flru_eval_side_effect(
         (
             "Ваш отклик\nРедактировать\nОтказаться от заказа\n"
             "Иван Тестов\n30.07.2026 в 15:52\n"
             "Иван, здравствуйте! Сделаю парсер за неделю, от 40 000 ₽.\n"
             "Срок: 7 дней\nСтоимость работ: 40 000 ₽\nЧат\n"
         ),
-    ]
+    )
     snap = read_submitted_offer_text(browser, "5515806")
     assert snap.ok
     assert snap.price == "40000"
@@ -663,3 +683,44 @@ def test_read_submitted_offer_text_bad_id() -> None:
     snap = read_submitted_offer_text(MagicMock(), "abc")
     assert not snap.ok
     assert snap.error == "bad_project_id"
+
+
+def test_submitted_looks_truncated_marker() -> None:
+    assert _submitted_looks_truncated("Текст\nПоказать весь текст") is True
+    assert _submitted_looks_truncated("ПОКАЗАТЬ ВЕСЬ ТЕКСТ") is True
+    assert _submitted_looks_truncated("Полный отклик без кнопки") is False
+    assert _submitted_looks_dirty("Короткий превью\nПоказать весь текст") is True
+
+
+def test_parse_submitted_offer_rejects_collapsed_preview() -> None:
+    text = (
+        "Ваш отклик\nРедактировать\nОтказаться от заказа\n"
+        "Александр Клычников\n"
+        "сделаю за 7 дней\n"
+        "14.12.2026 в 10:11\n"
+        "Здравствуйте! Соберу диспетчер обращений с маршрутизацией в Битрикс24.\n"
+        "Показать весь текст\n"
+        "Срок: 7 дней\nСтоимость работ: 45 000 ₽\n"
+        "Чат\n"
+    )
+    snap = parse_submitted_offer_from_text(text)
+    assert not snap.ok
+    assert snap.error == "collapsed_preview"
+    assert "Показать весь текст" not in (snap.description or "")
+    assert "сделаю за 7" not in (snap.description or "").lower()
+
+
+def test_read_submitted_offer_text_rejects_collapsed_after_expand() -> None:
+    collapsed = (
+        "Ваш отклик\nРедактировать\nОтказаться от заказа\n"
+        "Иван Тестов\n14.12.2026 в 10:11\n"
+        "сделаю за 5 дней\n"
+        "Здравствуйте! Короткий превью отклика без полного ТЗ.\n"
+        "Показать весь текст\n"
+        "Срок: 5 дней\nСтоимость работ: 20 000 ₽\nЧат\n"
+    )
+    browser = MagicMock()
+    browser.evaluate.side_effect = _flru_eval_side_effect(collapsed)
+    snap = read_submitted_offer_text(browser, "5532291")
+    assert not snap.ok
+    assert snap.error == "collapsed_preview"

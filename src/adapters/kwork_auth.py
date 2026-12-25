@@ -8,6 +8,7 @@ from src.browser.base import BrowserClient
 
 logger = logging.getLogger(__name__)
 
+KWORK_HOME_URL = "https://kwork.ru/"
 KWORK_LOGIN_URL = "https://kwork.ru/login"
 
 IS_LOGGED_IN_JS = """
@@ -95,6 +96,9 @@ def is_logged_in(browser: BrowserClient) -> bool:
 
 def login(browser: BrowserClient, credentials: KworkCredentials) -> None:
     browser.navigate(KWORK_LOGIN_URL)
+    if is_logged_in(browser):
+        logger.debug("Kwork: already logged in after /login navigate")
+        return
     js = LOGIN_FORM_JS_TEMPLATE.format(
         login_json=json.dumps(credentials.login),
         password_json=json.dumps(credentials.password),
@@ -106,9 +110,12 @@ def login(browser: BrowserClient, credentials: KworkCredentials) -> None:
             raise KworkAuthError(
                 "Kwork login blocked by CAPTCHA — complete manually in browser"
             )
+        if is_logged_in(browser):
+            logger.debug("Kwork: login form missing but session is active")
+            return
         raise KworkAuthError(f"Kwork login failed: {reason}")
 
-    browser.navigate("https://kwork.ru/")
+    browser.navigate(KWORK_HOME_URL)
     if not is_logged_in(browser):
         raise KworkAuthError("Kwork login submitted but session not detected")
 
@@ -119,6 +126,7 @@ def ensure_logged_in(
     *,
     force: bool = False,
 ) -> bool:
+    browser.navigate(KWORK_HOME_URL)
     if credentials is None:
         if is_logged_in(browser):
             return True
